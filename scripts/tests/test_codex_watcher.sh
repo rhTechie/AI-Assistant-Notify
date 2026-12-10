@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 TMP_DIR=$(mktemp -d)
 CODEX_LOG_FILE="$TMP_DIR/codex-tui.log"
 CODEX_SESSIONS_DIR="$TMP_DIR/sessions"

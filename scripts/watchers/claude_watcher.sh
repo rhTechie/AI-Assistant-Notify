@@ -254,6 +254,143 @@ watch_projects_jsonl() {
     declare -A claude_notified_turn=()
     declare -A claude_last_tool=()
     declare -A claude_notified_question=()
+    declare -A claude_generation=()
+    declare -A claude_pending_agents=()
+    declare -A claude_agent_lookup=()
+    declare -A claude_agent_candidates=()
+    declare -A claude_send_candidates=()
+
+    claude_pending_count_current_generation() {
+        local session_id="$1"
+        local generation="$2"
+        local key count=0
+        local -a pending_keys=()
+
+        if [ "${#claude_pending_agents[@]}" -gt 0 ]; then
+            pending_keys=("${!claude_pending_agents[@]}")
+        fi
+
+        for key in "${pending_keys[@]}"; do
+            case "$key" in
+                "${session_id}|"*) ;;
+                *) continue ;;
+            esac
+            if [ "${claude_pending_agents[$key]:-}" = "$generation" ]; then
+                count=$((count + 1))
+            fi
+        done
+
+        printf '%s' "$count"
+    }
+
+    claude_remove_task_notification() {
+        local session_id="$1"
+        local pairs="$2"
+        local item tool_id task_id key lookup
+        local -a notification_items=()
+
+        [ -n "$pairs" ] || return 0
+        IFS=',' read -r -a notification_items <<< "$pairs"
+
+        for item in "${notification_items[@]}"; do
+            [ -n "$item" ] || continue
+            case "$item" in
+                *=*)
+                    tool_id="${item%%=*}"
+                    task_id="${item#*=}"
+                    ;;
+                *)
+                    tool_id=""
+                    task_id="$item"
+                    ;;
+            esac
+
+            key=""
+            if [ -n "$tool_id" ]; then
+                key="${session_id}|${tool_id}"
+            fi
+
+            # Notifications may omit the tool-use id; resolve it via agentId/task-id.
+            if [ -z "$key" ] || [ -z "${claude_pending_agents[$key]+set}" ]; then
+                if [ -n "$task_id" ]; then
+                    lookup="${claude_agent_lookup[$task_id]:-}"
+                    # Only resolve within the notification's own session; an agentId
+                    # launched by another session must not remove its pending entry.
+                    case "$lookup" in
+                        "${session_id}|"*) key="$lookup" ;;
+                        *) key="" ;;
+                    esac
+                fi
+            fi
+
+            if [ -n "$key" ]; then
+                unset "claude_pending_agents[$key]"
+            fi
+        done
+
+        return 0
+    }
+
+    claude_clear_agent_candidates_for_session() {
+        local session_id="$1"
+        local key
+        local -a candidate_keys=()
+
+        if [ "${#claude_agent_candidates[@]}" -gt 0 ]; then
+            candidate_keys=("${!claude_agent_candidates[@]}")
+        fi
+
+        for key in "${candidate_keys[@]}"; do
+            case "$key" in
+                "${session_id}|"*) unset "claude_agent_candidates[$key]" ;;
+            esac
+        done
+    }
+
+    claude_clear_send_candidates_for_session() {
+        local session_id="$1"
+        local key
+        local -a candidate_keys=()
+
+        if [ "${#claude_send_candidates[@]}" -gt 0 ]; then
+            candidate_keys=("${!claude_send_candidates[@]}")
+        fi
+
+        for key in "${candidate_keys[@]}"; do
+            case "$key" in
+                "${session_id}|"*) unset "claude_send_candidates[$key]" ;;
+            esac
+        done
+    }
+
+    claude_clear_session_state_for_session() {
+        local session_id="$1"
+        local key lookup_key lookup_value
+        local -a pending_keys=() lookup_keys=()
+
+        if [ "${#claude_pending_agents[@]}" -gt 0 ]; then
+            pending_keys=("${!claude_pending_agents[@]}")
+        fi
+        for key in "${pending_keys[@]}"; do
+            case "$key" in
+                "${session_id}|"*) unset "claude_pending_agents[$key]" ;;
+            esac
+        done
+
+        # Drop agentId lookups that pointed at the removed pending entries.
+        if [ "${#claude_agent_lookup[@]}" -gt 0 ]; then
+            lookup_keys=("${!claude_agent_lookup[@]}")
+        fi
+        for lookup_key in "${lookup_keys[@]}"; do
+            lookup_value="${claude_agent_lookup[$lookup_key]:-}"
+            case "$lookup_value" in
+                "${session_id}|"*) unset "claude_agent_lookup[$lookup_key]" ;;
+            esac
+        done
+
+        claude_clear_agent_candidates_for_session "$session_id"
+        claude_clear_send_candidates_for_session "$session_id"
+    }
 
     claude_seed_file_state() {
         local file_path="$1"
@@ -276,17 +413,91 @@ watch_projects_jsonl() {
         local line="$2"
         local is_sidechain event_type subtype stop_reason session_id cwd uuid
         local content_kind has_tool_result text ask_ids last_tool prompt_source origin_kind is_meta projected
-        local tool_id question_key
+        local async_launches notif_pairs agent_tool_ids tool_id question_key
+        local send_tool_ids send_resumes
+        local launch_item launch_tool_id launch_agent_id launch_generation candidate_key agent_tool_id
+        local send_item send_tool_id send_agent_id send_lookup send_generation
+        local pending_count
+        local -a launch_items=() agent_tool_id_list=() send_tool_id_list=() resume_items=()
 
         case "$line" in
             *'"type":"assistant"'*|*'"type":"user"'*|*'"type":"system"'*|\
-            *'"type": "assistant"'*|*'"type": "user"'*|*'"type": "system"'*) ;;
+            *'"type":"queue-operation"'*|\
+            *'"type": "assistant"'*|*'"type": "user"'*|*'"type": "system"'*|\
+            *'"type": "queue-operation"'*) ;;
             *) return 0 ;;
         esac
 
         projected=$(printf '%s\n' "$line" | jq -r '
             select(type == "object")
-            | {
+            | def text_of:
+                if type == "string" then .
+                elif type == "array" then
+                    ([.[]? | select((.type? // "") == "text") | (.text // "")] | join("\n"))
+                else "" end;
+              def is_task_notification_record:
+                (.type == "queue-operation")
+                or (.type == "user"
+                    and (((.promptSource? // "") == "system")
+                         or ((.origin.kind? // "") == "task-notification")));
+              def notification_pairs:
+                (if .type == "queue-operation" then (.content // "")
+                 elif (.type == "user") and is_task_notification_record then (.message.content? // "")
+                 else "" end | text_of) as $content
+                | if ($content | contains("<task-notification>")) then
+                    [ ($content | scan("<task-notification>[\\s\\S]*?</task-notification>"))
+                      | ((capture("<tool-use-id>(?<v>[^<]*)</tool-use-id>")? // {}) | (.v // "")) as $tool
+                      | ((capture("<task-id>(?<v>[^<]*)</task-id>")? // {}) | (.v // "")) as $task
+                      | select((($tool | length) > 0) or (($task | length) > 0))
+                      | "\($tool)=\($task)"
+                    ] | join(",")
+                  else "" end;
+              def async_launches:
+                if .type == "user" and (.message.content? | type) == "array" then
+                    [ .message.content[]?
+                      | select((.type? // "") == "tool_result")
+                      | (.content | text_of) as $content
+                      | select($content | test("^[[:space:]]*Async agent launched successfully\\."))
+                      | (.tool_use_id // "") as $tool_id
+                      | (($content | capture("agentId:[[:space:]]*(?<v>[A-Za-z0-9_.-]+)")? // {}) | (.v // "")) as $agent_id
+                      | select(($tool_id | length) > 0)
+                      | "\($tool_id)=\($agent_id)"
+                    ] | join(",")
+                  else "" end;
+              def collect_agent_tool_ids:
+                if .type == "assistant" and (.message.content? | type) == "array" then
+                    [ .message.content[]?
+                      | select((.type? // "") == "tool_use")
+                      | select(((.name? // "") == "Agent") or ((.name? // "") == "Task"))
+                      | (.id // "")
+                      | select(length > 0)
+                    ] | join(",")
+                  else "" end;
+              def collect_send_tool_ids:
+                if .type == "assistant" and (.message.content? | type) == "array" then
+                    [ .message.content[]?
+                      | select((.type? // "") == "tool_use")
+                      | select((.name? // "") == "SendMessage")
+                      | (.id // "")
+                      | select(length > 0)
+                    ] | join(",")
+                  else "" end;
+              def collect_send_resumes:
+                if .type == "user" and (.message.content? | type) == "array" then
+                    [ .message.content[]?
+                      | select((.type? // "") == "tool_result")
+                      | (.content | text_of) as $content
+                      | select($content | contains("\"resumedAgentId\""))
+                      | ($content | fromjson? // {}) as $parsed
+                      | select(($parsed.success? != false))
+                      | (($parsed.resumedAgentId // "") | tostring) as $agent_id
+                      | select(($agent_id | length) > 0)
+                      | (.tool_use_id // "") as $tool_id
+                      | select(($tool_id | length) > 0)
+                      | "\($tool_id)=\($agent_id)"
+                    ] | join(",")
+                  else "" end;
+              {
                 is_sidechain: (.isSidechain == true),
                 type: (.type // ""),
                 subtype: (.subtype // ""),
@@ -301,25 +512,36 @@ watch_projects_jsonl() {
                     else false end
                 ),
                 text: (
-                    if (.message.content? | type) == "string" then .message.content
+                    if (.message.content? | type) == "string" then
+                        # 仅真正任务通知的正文可能很大；只在下游用 jq 提取 id，不进入 bash。
+                        if is_task_notification_record and (.message.content | contains("<task-notification>")) then ""
+                        else .message.content end
                     elif (.message.content? | type) == "array" then
-                        ([.message.content[]? | select(.type == "text") | (.text // "")] | join(" "))
+                        ([.message.content[]? | select(.type == "text") | (.text // "")] | join(" ")) as $joined
+                        | if is_task_notification_record and ($joined | contains("<task-notification>")) then "" else $joined end
                     else "" end
                 ),
                 ask_ids: ([.message.content[]? | select(.type == "tool_use" and .name == "AskUserQuestion") | (.id // "")] | join(",")),
                 last_tool: ([.message.content[]? | select(.type == "tool_use" and .name != "AskUserQuestion") | (.name // "")] | last // ""),
                 prompt_source: (.promptSource // ""),
                 origin_kind: (.origin.kind // ""),
-                is_meta: (.isMeta == true)
-            }
+                is_meta: (.isMeta == true),
+                agent_tool_ids: collect_agent_tool_ids,
+                async_launches: async_launches,
+                notif_pairs: notification_pairs,
+                send_tool_ids: collect_send_tool_ids,
+                send_resumes: collect_send_resumes
+              }
             | [ .is_sidechain, .type, .subtype, .stop_reason, .session_id, .cwd, .uuid,
-                .content_kind, .has_tool_result, .text, .ask_ids, .last_tool, .prompt_source, .origin_kind, .is_meta ]
+                .content_kind, .has_tool_result, .text, .ask_ids, .last_tool, .prompt_source, .origin_kind, .is_meta,
+                .agent_tool_ids, .async_launches, .notif_pairs, .send_tool_ids, .send_resumes ]
             | map(tostring | gsub("[\r\n\t\u001f]"; " ")) | join("\u001f")
         ' 2>/dev/null) || return 0
         [ -n "$projected" ] || return 0
 
         IFS=$'\x1f' read -r is_sidechain event_type subtype stop_reason session_id cwd uuid \
-            content_kind has_tool_result text ask_ids last_tool prompt_source origin_kind is_meta <<< "$projected" || true
+            content_kind has_tool_result text ask_ids last_tool prompt_source origin_kind is_meta \
+            agent_tool_ids async_launches notif_pairs send_tool_ids send_resumes <<< "$projected" || true
 
         if [ "$is_sidechain" = "true" ]; then
             return 0
@@ -338,6 +560,65 @@ watch_projects_jsonl() {
             user)
                 if [ "$content_kind" != "string" ] && [ "$content_kind" != "array" ]; then
                     return 0
+                fi
+
+                # 后台任务完成通知：按 tool-use-id（或 agentId 回退）解除挂起，
+                # 通知本身绝不开启新一轮。
+                if [ -n "$notif_pairs" ]; then
+                    claude_remove_task_notification "$session_id" "$notif_pairs"
+                    return 0
+                fi
+
+                # 异步 Agent/Task 启动结果：记录挂起，等待 task notification。
+                if [ -n "$async_launches" ]; then
+                    IFS=',' read -r -a launch_items <<< "$async_launches"
+                    for launch_item in "${launch_items[@]}"; do
+                        [ -n "$launch_item" ] || continue
+                        launch_tool_id="${launch_item%%=*}"
+                        launch_agent_id="${launch_item#*=}"
+                        [ -n "$launch_tool_id" ] || continue
+                        candidate_key="${session_id}|${launch_tool_id}"
+                        # 只有本会话中由 Agent/Task tool_use 发起的调用才算异步子代理；
+                        # Bash 输出里出现同样字样不得挂起回合。
+                        if [ -z "${claude_agent_candidates[$candidate_key]+set}" ]; then
+                            continue
+                        fi
+                        unset "claude_agent_candidates[$candidate_key]"
+                        launch_generation="${claude_generation[$session_id]:-0}"
+                        claude_pending_agents["$candidate_key"]="$launch_generation"
+                        if [ -n "$launch_agent_id" ]; then
+                            claude_agent_lookup["$launch_agent_id"]="$candidate_key"
+                        fi
+                    done
+                fi
+
+                # SendMessage 恢复已完成的异步子 agent：结果里带回 resumedAgentId。
+                # 只有本会话中真实发出过该 SendMessage 且目标属于本会话时才重新挂起，
+                # 恢复到当前 generation，避免恢复后的子 agent 运行期间提前通知。
+                if [ -n "$send_resumes" ]; then
+                    IFS=',' read -r -a resume_items <<< "$send_resumes"
+                    for send_item in "${resume_items[@]}"; do
+                        [ -n "$send_item" ] || continue
+                        send_tool_id="${send_item%%=*}"
+                        send_agent_id="${send_item#*=}"
+                        [ -n "$send_tool_id" ] || continue
+                        [ -n "$send_agent_id" ] || continue
+                        candidate_key="${session_id}|${send_tool_id}"
+                        if [ -z "${claude_send_candidates[$candidate_key]+set}" ]; then
+                            continue
+                        fi
+                        unset "claude_send_candidates[$candidate_key]"
+                        send_lookup="${claude_agent_lookup[$send_agent_id]:-}"
+                        case "$send_lookup" in
+                            "${session_id}|"*) ;;
+                            *) continue ;;
+                        esac
+                        [ -n "$send_lookup" ] || continue
+                        send_generation="${claude_generation[$session_id]:-0}"
+                        # 不覆盖 lookup：通知按新 tool-use-id 找不到挂起项时，
+                        # 仍会回退到 agentId，从而释放这里重新挂起的原始键。
+                        claude_pending_agents["$send_lookup"]="$send_generation"
+                    done
                 fi
 
                 if [[ "$text" == *"[Request interrupted by user"* ]]; then
@@ -365,11 +646,30 @@ watch_projects_jsonl() {
                         ;;
                 esac
 
+                # 每个真实用户回合递增 generation；旧回合的挂起 Agent 不再阻塞新回合。
+                claude_generation["$session_id"]=$(( ${claude_generation[$session_id]:-0} + 1 ))
                 claude_active_turn["$session_id"]=1
                 claude_notified_turn["$session_id"]=0
                 unset "claude_last_tool[$session_id]"
                 ;;
             assistant)
+                if [ -n "$agent_tool_ids" ]; then
+                    IFS=',' read -r -a agent_tool_id_list <<< "$agent_tool_ids"
+                    for agent_tool_id in "${agent_tool_id_list[@]}"; do
+                        [ -n "$agent_tool_id" ] || continue
+                        claude_agent_candidates["${session_id}|${agent_tool_id}"]=1
+                    done
+                fi
+
+                # 记录本会话发出的 SendMessage tool_use，供对应 tool_result 校验。
+                if [ -n "$send_tool_ids" ]; then
+                    IFS=',' read -r -a send_tool_id_list <<< "$send_tool_ids"
+                    for send_tool_id in "${send_tool_id_list[@]}"; do
+                        [ -n "$send_tool_id" ] || continue
+                        claude_send_candidates["${session_id}|${send_tool_id}"]=1
+                    done
+                fi
+
                 if [ -n "$ask_ids" ]; then
                     local -a ask_tool_ids=()
                     IFS=',' read -r -a ask_tool_ids <<< "$ask_ids"
@@ -394,28 +694,47 @@ watch_projects_jsonl() {
                 if [ "$stop_reason" = "end_turn" ] && \
                     [ "${claude_active_turn[$session_id]:-0}" = "1" ] && \
                     [ "${claude_notified_turn[$session_id]:-0}" = "0" ]; then
-                    claude_emit_turn_complete \
-                        "$notify_callback" \
+                    pending_count=$(claude_pending_count_current_generation \
                         "$session_id" \
-                        "$uuid" \
-                        "$cwd" \
-                        "${claude_last_tool[$session_id]:-}"
-                    claude_notified_turn["$session_id"]=1
-                    claude_active_turn["$session_id"]=0
+                        "${claude_generation[$session_id]:-0}")
+                    if [ "$pending_count" -gt 0 ]; then
+                        append_log "$runtime_log" "claude_watcher defer turn_complete file=$file_path pending_agents=$pending_count"
+                    else
+                        claude_emit_turn_complete \
+                            "$notify_callback" \
+                            "$session_id" \
+                            "$uuid" \
+                            "$cwd" \
+                            "${claude_last_tool[$session_id]:-}"
+                        claude_notified_turn["$session_id"]=1
+                        claude_active_turn["$session_id"]=0
+                    fi
                 fi
                 ;;
             system)
                 if [ "$subtype" = "turn_duration" ] && \
                     [ "${claude_active_turn[$session_id]:-0}" = "1" ] && \
                     [ "${claude_notified_turn[$session_id]:-0}" = "0" ]; then
-                    claude_emit_turn_complete \
-                        "$notify_callback" \
+                    pending_count=$(claude_pending_count_current_generation \
                         "$session_id" \
-                        "$uuid" \
-                        "$cwd" \
-                        "${claude_last_tool[$session_id]:-}"
-                    claude_notified_turn["$session_id"]=1
-                    claude_active_turn["$session_id"]=0
+                        "${claude_generation[$session_id]:-0}")
+                    if [ "$pending_count" -gt 0 ]; then
+                        append_log "$runtime_log" "claude_watcher defer turn_complete file=$file_path pending_agents=$pending_count"
+                    else
+                        claude_emit_turn_complete \
+                            "$notify_callback" \
+                            "$session_id" \
+                            "$uuid" \
+                            "$cwd" \
+                            "${claude_last_tool[$session_id]:-}"
+                        claude_notified_turn["$session_id"]=1
+                        claude_active_turn["$session_id"]=0
+                    fi
+                fi
+                ;;
+            queue-operation)
+                if [ -n "$notif_pairs" ]; then
+                    claude_remove_task_notification "$session_id" "$notif_pairs"
                 fi
                 ;;
         esac
@@ -423,7 +742,7 @@ watch_projects_jsonl() {
         return 0
     }
 
-    local file line_count file_size current_head file_signature discovered known_file
+    local file line_count file_size current_head file_signature discovered known_file known_session
     while IFS= read -r file; do
         [ -n "$file" ] || continue
         case "$file" in
@@ -452,6 +771,10 @@ watch_projects_jsonl() {
         for known_file in "${!claude_offset_by_file[@]}"; do
             if [ ! -f "$known_file" ]; then
                 append_log "$runtime_log" "claude_watcher remove missing file=$known_file"
+                known_session="${claude_session_by_file[$known_file]:-}"
+                if [ -n "$known_session" ]; then
+                    claude_clear_session_state_for_session "$known_session"
+                fi
                 unset "claude_offset_by_file[$known_file]"
                 unset "claude_size_by_file[$known_file]"
                 unset "claude_signature_by_file[$known_file]"
@@ -490,6 +813,7 @@ watch_projects_jsonl() {
                     [ "$current_head" != "${claude_head_by_file[$file]:-}" ]
             }; then
                 append_log "$runtime_log" "claude_watcher reset file=$file previous_offset=${claude_offset_by_file[$file]:-0} line_count=$line_count previous_size=${claude_size_by_file[$file]:-unknown} file_size=$file_size"
+                claude_clear_session_state_for_session "${claude_session_by_file[$file]:-$(basename "$file" .jsonl)}"
                 claude_seed_file_state "$file" 0
             fi
 
