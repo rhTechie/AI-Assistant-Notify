@@ -14,7 +14,6 @@
 - 监测 Codex 主会话的提问、完成、中断和失败事件
 - 监测 Claude Code 主会话的一轮完整问答结束，以及 `AskUserQuestion` 提问
 - 多 Agent 模式下忽略内部子会话，只通知用户主会话
-- Claude Code 的子 agent 记录按文件排除，子 agent 结束不会触发通知
 - 提问通知提示返回对应会话回答，不发送问题正文
 - 通知只包含项目名，以及结束通知中的最近工具名；不发送完整命令参数、绝对路径或 session id
 - 飞书临时失败支持有边界的超时与重试
@@ -44,14 +43,12 @@ Claude Code 监听器读取主会话的 JSONL 文件：
 ~/.claude/projects/<项目>/<session-uuid>/subagents/agent-*.jsonl
 ```
 
-子 agent 记录带有 `isSidechain=true`。由于监听器不读取这些文件，子 agent 或内部并行任务结束时不会产生用户通知。
-
 Claude Code 只在以下两类场景发送通知：
 
-1. **一轮完整问答结束**：记录中出现 `assistant.message.stop_reason=end_turn`，或 `system.subtype=turn_duration`。同一轮只通知一次。
+1. **一轮完整问答结束**：记录中出现 `assistant.message.stop_reason=end_turn`，或 `system.subtype=turn_duration`。如果当前轮仍有异步启动的子 agent 在运行，则延后到它们全部结束后的最终回答再通知；通过 `SendMessage` 恢复的子 agent 也会重新视为挂起，直到它再次停止，完成通知继续延后；同一轮只通知一次。
 2. **Claude 向用户提问**：记录中出现 `AskUserQuestion`。
 
-中断（`[Request interrupted by user]`）不通知。监听器只把用户输入（`promptSource=typed` 或 `queued`，或 `origin.kind=human`）的记录视为新一轮开始；后台任务通知、系统提醒和斜杠命令输出不会触发完成通知。
+中断（`[Request interrupted by user]`）**不发送通知**：Claude Code 的主会话会记录中断，但监听器按设计只抑制该轮的完成通知，不产生 `turn_interrupted`/`turn_failed` 事件；中断后继续提问会作为新一轮正常通知。监听器只把用户输入（`promptSource=typed` 或 `queued`，或 `origin.kind=human`）的记录视为新一轮开始；后台任务通知、系统提醒和斜杠命令输出不会触发完成通知。
 
 **权限审批不在监听范围内。** Claude Code 等待工具授权（权限审批弹窗）时不属于 `AskUserQuestion`，也不会写入上述主会话事件，因此不会发送飞书通知。如果用户等待的是工具授权，本工具不会有提醒。
 
@@ -231,7 +228,7 @@ Core events: verified
 如果脚本没有执行权限，可以先运行：
 
 ```bash
-chmod +x ./bin/ai-assistant-notify ./scripts/test.sh ./scripts/test_*.sh
+chmod +x ./bin/ai-assistant-notify ./scripts/test.sh ./scripts/tests/test_*.sh
 ```
 
 ## 排障
@@ -262,7 +259,11 @@ Claude Code 相关检查：
 
 - `~/.claude/projects/` 是否存在
 - 对应项目目录下是否已有 `<session-uuid>.jsonl` 主会话文件
-- 是否只看到 `<session-uuid>/subagents/agent-*.jsonl`。这些是子 agent 记录，按设计不会触发通知
+- 是否只看到 `<session-uuid>/subagents/agent-*.jsonl`。这些是子 agent 记录，按设计不会触发通知；子 agent 结束本身只会解除该子 agent 对主会话完成通知的延后
+- 运行日志中是否出现 `claude_watcher defer turn_complete`。这表示当前轮仍有异步启动的子 agent 在运行，完成通知被延后
+- 预期完成通知但未收到时，确认当前轮是否还有异步启动的子 agent 未结束；全部子 agent 结束后，最终回答到达时才发送完成通知
+- 后台 Bash 任务不会延后完成通知，无需把它当作阻塞中的子 agent
+- 若某个异步子 agent 没有发出结束记录，当前轮的完成通知会保持延后；发送新的提问会开始新一轮跟踪
 - `status` 中 `Claude` 行的数据源是否为 `projects_jsonl`
 - `status` 中 Claude 的 `Core events` 是否正常
 - 是否在等待权限审批。权限审批弹窗不写入 `AskUserQuestion` 事件，因此不会通知

@@ -3,6 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 TMP_DIR=$(mktemp -d)
 MOCK_SEQUENCE_FILE="$TMP_DIR/responses"
 MOCK_CALL_COUNT_FILE="$TMP_DIR/call-count"
@@ -20,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 
 # shellcheck disable=SC1091
-source "$SCRIPT_DIR/lib_notify.sh"
+source "$REPO_ROOT/scripts/lib_notify.sh"
 
 fail() {
     echo "Test failed: $*" >&2
