@@ -243,6 +243,21 @@ assistant_tool_line() {
         "$is_sidechain" "$session_id" "$cwd" "$tool_name" "$tool_id" "$input_json" "$uuid"
 }
 
+# An assistant tool_use record that also carries stop_reason=end_turn (for
+# example a question or plan approval requested at the end of a turn).
+assistant_tool_end_turn_line() {
+    local session_id="$1"
+    local cwd="$2"
+    local tool_name="$3"
+    local tool_id="$4"
+    local input_json="$5"
+    local uuid="$6"
+    local is_sidechain="${7:-false}"
+
+    printf '{"type":"assistant","isSidechain":%s,"sessionId":"%s","cwd":"%s","message":{"role":"assistant","content":[{"type":"tool_use","name":"%s","id":"%s","input":%s}],"stop_reason":"end_turn"},"uuid":"%s"}' \
+        "$is_sidechain" "$session_id" "$cwd" "$tool_name" "$tool_id" "$input_json" "$uuid"
+}
+
 # SendMessage resume: an assistant SendMessage tool_use followed by a user
 # tool_result. The result content is itself a JSON document, so build that
 # record with jq to escape the embedded JSON string correctly.
@@ -449,6 +464,18 @@ SESSION_R21_X="cafe0009-dddd-7ddd-8ddd-dddddddddddd"
 SESSION_R21_Y="cafe000a-eeee-7eee-8eee-eeeeeeeeeeee"
 SESSION_R21_GATE="cafe000b-ffff-7fff-8fff-ffffffffffff"
 SESSION_R21_FAIL="cafe000c-abcd-7abc-8abc-abcdefabcdef"
+SESSION_R22="cafe000d-1111-7111-8111-111111111111"
+SESSION_R23="cafe000e-2222-7222-8222-222222222222"
+SESSION_R24="cafe000f-3333-7333-8333-333333333333"
+SESSION_R25="cafe0010-4444-7444-8444-444444444444"
+SESSION_R26="cafe0011-5555-7555-8555-555555555555"
+SESSION_R27="cafe0012-6666-7666-8666-666666666666"
+SESSION_R28="cafe0013-7777-7777-8777-777777777777"
+SESSION_R29="cafe0014-8888-7888-8888-888888888888"
+SESSION_R30="cafe0015-9999-7999-8999-999999999999"
+SESSION_R31="cafe0016-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
+SESSION_R32="cafe0017-bbbb-7bbb-8bbb-bbbbbbbbbbbb"
+SESSION_R33="cafe0018-cccc-7ccc-8ccc-cccccccccccc"
 
 # ---------------------------------------------------------------------------
 # Version detection and compatibility checks
@@ -1745,6 +1772,487 @@ assert_message_not_contains "$SESSION_R21_X"
 assert_message_not_contains "$SESSION_R21_Y"
 assert_message_not_contains "$SESSION_R21_GATE"
 assert_message_not_contains "$SESSION_R21_FAIL"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run22: ExitPlanMode waiting notification. A single plan-approval tool_use
+# notifies once as plan_approval_requested with the project name, does not
+# leak the plan/tool id/paths/session id, emits no turn_complete, and a
+# duplicated line does not re-notify.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run22-projects"
+session_r22_file="$PROJECTS_DIR/project-r22/$SESSION_R22.jsonl"
+mkdir -p "$(dirname "$session_r22_file")"
+: > "$session_r22_file"
+
+TOOL_R22_PLAN="toolu_r22_plan"
+R22_PLAN_BODY="secret-r22-plan-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r22_file" "$(user_prompt_line "$SESSION_R22" "/tmp/private-parent/project-r22" "secret-r22-prompt" "user-r22-1")"
+R22_PLAN_TOOL_LINE=$(assistant_tool_line "$SESSION_R22" "/tmp/private-parent/project-r22" "ExitPlanMode" "$TOOL_R22_PLAN" "{\"plan\":\"$R22_PLAN_BODY\"}" "assistant-r22-plan")
+append_json_line "$session_r22_file" "$R22_PLAN_TOOL_LINE"
+wait_for_event_count 1
+sleep 0.3
+
+assert_contains "claude|plan_approval_requested|$SESSION_R22|$TOOL_R22_PLAN|"
+assert_contains 'Claude Code 正在等待你确认计划，请返回会话回答。 项目：project-r22。'
+assert_not_contains "claude|turn_complete|$SESSION_R22|"
+assert_not_contains '最近工具'
+assert_not_contains "$R22_PLAN_BODY"
+assert_not_contains 'secret-r22-prompt'
+assert_not_contains '/tmp/private-parent'
+assert_message_not_contains "$TOOL_R22_PLAN"
+assert_message_not_contains "$SESSION_R22"
+assert_message_not_contains '/tmp/private-parent'
+assert_event_count 1 "plan approval event for a single ExitPlanMode tool_use"
+
+# Replaying the exact same tool_use record must not notify again.
+append_json_line "$session_r22_file" "$R22_PLAN_TOOL_LINE"
+sleep 0.5
+assert_event_count 1 "plan approval event after a duplicate ExitPlanMode line"
+assert_not_contains "claude|turn_complete|$SESSION_R22|"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run23: ExitPlanMode with its approval tool_result appended in the same batch
+# must not notify. The final end_turn still completes the turn once.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run23-projects"
+session_r23_file="$PROJECTS_DIR/project-r23/$SESSION_R23.jsonl"
+mkdir -p "$(dirname "$session_r23_file")"
+: > "$session_r23_file"
+
+TOOL_R23_PLAN="toolu_r23_plan"
+R23_PLAN_BODY="secret-r23-plan-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r23_file" "$(user_prompt_line "$SESSION_R23" "/tmp/private-parent/project-r23" "secret-r23-prompt" "user-r23-1")"
+sleep 0.4
+R23_PLAN_TOOL_LINE=$(assistant_tool_line "$SESSION_R23" "/tmp/private-parent/project-r23" "ExitPlanMode" "$TOOL_R23_PLAN" "{\"plan\":\"$R23_PLAN_BODY\"}" "assistant-r23-plan")
+R23_PLAN_RESULT_LINE=$(tool_result_text_line "$SESSION_R23" "/tmp/private-parent/project-r23" "$TOOL_R23_PLAN" "User approved the plan" "r23-plan-result")
+printf '%s\n%s\n' "$R23_PLAN_TOOL_LINE" "$R23_PLAN_RESULT_LINE" >> "$session_r23_file"
+sleep 0.5
+assert_event_count 0 "plan approval event when the tool_result arrives in the same batch"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R23|"
+
+append_json_line "$session_r23_file" "$(assistant_end_line "$SESSION_R23" "/tmp/private-parent/project-r23" "r23-final")"
+wait_for_event_count 1
+sleep 0.3
+
+assert_contains "claude|turn_complete|$SESSION_R23|r23-final|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R23|"
+assert_not_contains "$R23_PLAN_BODY"
+assert_message_not_contains "$SESSION_R23"
+assert_event_count 1 "one turn_complete after an approved plan"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run24: AskUserQuestion with a matching tool_result appended in the same batch
+# must not produce a stale question_requested. A later end_turn completes.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run24-projects"
+session_r24_file="$PROJECTS_DIR/project-r24/$SESSION_R24.jsonl"
+mkdir -p "$(dirname "$session_r24_file")"
+: > "$session_r24_file"
+
+TOOL_R24_Q="toolu_r24_question"
+R24_QUESTION_BODY="secret-r24-question-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r24_file" "$(user_prompt_line "$SESSION_R24" "/tmp/private-parent/project-r24" "secret-r24-prompt" "user-r24-1")"
+sleep 0.4
+R24_QUESTION_LINE=$(assistant_tool_line "$SESSION_R24" "/tmp/private-parent/project-r24" "AskUserQuestion" "$TOOL_R24_Q" "{\"questions\":[{\"question\":\"$R24_QUESTION_BODY\"}]}" "assistant-r24-question")
+R24_ANSWER_LINE=$(tool_result_text_line "$SESSION_R24" "/tmp/private-parent/project-r24" "$TOOL_R24_Q" "Answer: option A" "r24-answer")
+printf '%s\n%s\n' "$R24_QUESTION_LINE" "$R24_ANSWER_LINE" >> "$session_r24_file"
+sleep 0.5
+assert_event_count 0 "question event when the answer arrives in the same batch"
+assert_not_contains "claude|question_requested|$SESSION_R24|"
+
+append_json_line "$session_r24_file" "$(assistant_end_line "$SESSION_R24" "/tmp/private-parent/project-r24" "r24-final")"
+wait_for_event_count 1
+sleep 0.3
+
+assert_contains "claude|turn_complete|$SESSION_R24|r24-final|"
+assert_not_contains "claude|question_requested|$SESSION_R24|"
+assert_not_contains "$R24_QUESTION_BODY"
+assert_message_not_contains "$SESSION_R24"
+assert_event_count 1 "one turn_complete after an in-band answered question"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run25: Late AskUserQuestion/ExitPlanMode after an interrupt must not notify
+# or complete the turn. A new typed prompt starts a fresh turn in which a new
+# question notifies normally.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run25-projects"
+session_r25_file="$PROJECTS_DIR/project-r25/$SESSION_R25.jsonl"
+mkdir -p "$(dirname "$session_r25_file")"
+: > "$session_r25_file"
+
+TOOL_R25_LATE_Q="toolu_r25_late_question"
+TOOL_R25_LATE_P="toolu_r25_late_plan"
+TOOL_R25_NEW_Q="toolu_r25_new_question"
+R25_LATE_Q_BODY="secret-r25-late-question-body"
+R25_LATE_P_BODY="secret-r25-late-plan-body"
+R25_NEW_Q_BODY="secret-r25-new-question-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r25_file" "$(user_prompt_line "$SESSION_R25" "/tmp/private-parent/project-r25" "secret-r25-old-prompt" "user-r25-1")"
+append_json_line "$session_r25_file" "$(interrupt_line "$SESSION_R25" "/tmp/private-parent/project-r25" "r25-interrupt")"
+sleep 0.4
+assert_event_count 0 "no event for the prompt and interrupt"
+
+# The late tool_use lines arrive after the interrupt was processed.
+append_json_line "$session_r25_file" "$(assistant_tool_line "$SESSION_R25" "/tmp/private-parent/project-r25" "AskUserQuestion" "$TOOL_R25_LATE_Q" "{\"questions\":[{\"question\":\"$R25_LATE_Q_BODY\"}]}" "assistant-r25-late-question")"
+append_json_line "$session_r25_file" "$(assistant_tool_line "$SESSION_R25" "/tmp/private-parent/project-r25" "ExitPlanMode" "$TOOL_R25_LATE_P" "{\"plan\":\"$R25_LATE_P_BODY\"}" "assistant-r25-late-plan")"
+append_json_line "$session_r25_file" "$(assistant_end_line "$SESSION_R25" "/tmp/private-parent/project-r25" "r25-late-end")"
+sleep 0.6
+assert_event_count 0 "late question/plan/end_turn after an interrupt add no event"
+assert_not_contains "claude|question_requested|$SESSION_R25|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R25|"
+assert_not_contains "claude|turn_complete|$SESSION_R25|"
+
+# A real new user prompt starts a new turn; a question now notifies again.
+append_json_line "$session_r25_file" "$(user_prompt_line "$SESSION_R25" "/tmp/private-parent/project-r25" "secret-r25-new-prompt" "user-r25-2")"
+append_json_line "$session_r25_file" "$(assistant_tool_line "$SESSION_R25" "/tmp/private-parent/project-r25" "AskUserQuestion" "$TOOL_R25_NEW_Q" "{\"questions\":[{\"question\":\"$R25_NEW_Q_BODY\"}]}" "assistant-r25-new-question")"
+wait_for_event_count 1
+sleep 0.4
+
+assert_contains "claude|question_requested|$SESSION_R25|$TOOL_R25_NEW_Q|"
+assert_contains 'Claude Code 向你提出了问题，请返回会话回答。 项目：project-r25。'
+assert_not_contains "claude|question_requested|$SESSION_R25|$TOOL_R25_LATE_Q|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R25|$TOOL_R25_LATE_P|"
+assert_not_contains "claude|turn_complete|$SESSION_R25|r25-late-end|"
+assert_not_contains "$R25_LATE_Q_BODY"
+assert_not_contains "$R25_LATE_P_BODY"
+assert_not_contains "$R25_NEW_Q_BODY"
+assert_message_not_contains "$SESSION_R25"
+assert_event_count 1 "new question notifies after a real user prompt following an interrupt"
+
+append_json_line "$session_r25_file" "$(assistant_end_line "$SESSION_R25" "/tmp/private-parent/project-r25" "r25-final")"
+wait_for_event_count 2
+sleep 0.3
+assert_contains "claude|turn_complete|$SESSION_R25|r25-final|"
+assert_event_count 2 "new turn completes after the resumed question"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run26: One assistant record carrying AskUserQuestion/ExitPlanMode tool_use
+# with stop_reason=end_turn sends only the waiting notification, never a
+# turn_complete. A later final end_turn record completes the turn once.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run26-projects"
+session_r26_file="$PROJECTS_DIR/project-r26/$SESSION_R26.jsonl"
+mkdir -p "$(dirname "$session_r26_file")"
+: > "$session_r26_file"
+
+TOOL_R26_Q="toolu_r26_question"
+TOOL_R26_P="toolu_r26_plan"
+R26_Q_BODY="secret-r26-question-body"
+R26_P_BODY="secret-r26-plan-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r26_file" "$(user_prompt_line "$SESSION_R26" "/tmp/private-parent/project-r26" "secret-r26-prompt" "user-r26-1")"
+sleep 0.4
+append_json_line "$session_r26_file" "$(assistant_tool_end_turn_line "$SESSION_R26" "/tmp/private-parent/project-r26" "AskUserQuestion" "$TOOL_R26_Q" "{\"questions\":[{\"question\":\"$R26_Q_BODY\"}]}" "assistant-r26-question-end")"
+wait_for_event_count 1
+sleep 0.4
+assert_contains "claude|question_requested|$SESSION_R26|$TOOL_R26_Q|"
+assert_contains '项目：project-r26。'
+assert_not_contains "claude|turn_complete|$SESSION_R26|"
+assert_event_count 1 "only question_requested for an end_turn question record"
+
+append_json_line "$session_r26_file" "$(assistant_tool_end_turn_line "$SESSION_R26" "/tmp/private-parent/project-r26" "ExitPlanMode" "$TOOL_R26_P" "{\"plan\":\"$R26_P_BODY\"}" "assistant-r26-plan-end")"
+wait_for_event_count 2
+sleep 0.4
+assert_contains "claude|plan_approval_requested|$SESSION_R26|$TOOL_R26_P|"
+assert_not_contains "claude|turn_complete|$SESSION_R26|"
+assert_event_count 2 "plan approval adds no turn_complete for an end_turn record"
+
+append_json_line "$session_r26_file" "$(assistant_end_line "$SESSION_R26" "/tmp/private-parent/project-r26" "r26-final")"
+wait_for_event_count 3
+sleep 0.3
+assert_contains "claude|turn_complete|$SESSION_R26|r26-final|"
+assert_not_contains "$R26_Q_BODY"
+assert_not_contains "$R26_P_BODY"
+assert_message_not_contains "$SESSION_R26"
+assert_event_count 3 "final end_turn completes once after waiting notifications"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run27: Two sequential AskUserQuestion tool_use lines with different ids in
+# the same session each notify once.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run27-projects"
+session_r27_file="$PROJECTS_DIR/project-r27/$SESSION_R27.jsonl"
+mkdir -p "$(dirname "$session_r27_file")"
+: > "$session_r27_file"
+
+TOOL_R27_Q1="toolu_r27_question_1"
+TOOL_R27_Q2="toolu_r27_question_2"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r27_file" "$(user_prompt_line "$SESSION_R27" "/tmp/private-parent/project-r27" "secret-r27-prompt" "user-r27-1")"
+append_json_line "$session_r27_file" "$(assistant_tool_line "$SESSION_R27" "/tmp/private-parent/project-r27" "AskUserQuestion" "$TOOL_R27_Q1" '{"questions":[{"question":"secret-r27-q1"}]}' "assistant-r27-q1")"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|question_requested|$SESSION_R27|$TOOL_R27_Q1|"
+assert_event_count 1 "first sequential question notifies once"
+
+append_json_line "$session_r27_file" "$(assistant_tool_line "$SESSION_R27" "/tmp/private-parent/project-r27" "AskUserQuestion" "$TOOL_R27_Q2" '{"questions":[{"question":"secret-r27-q2"}]}' "assistant-r27-q2")"
+wait_for_event_count 2
+sleep 0.3
+assert_contains "claude|question_requested|$SESSION_R27|$TOOL_R27_Q2|"
+assert_not_contains "claude|turn_complete|$SESSION_R27|"
+assert_not_contains 'secret-r27-q1'
+assert_not_contains 'secret-r27-q2'
+assert_message_not_contains "$SESSION_R27"
+assert_event_count 2 "second sequential question with a new id notifies once"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run28: A compact-JSON whitespace variant (`"type" : "assistant"`) is still
+# recognized and triggers the question notification.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run28-projects"
+session_r28_file="$PROJECTS_DIR/project-r28/$SESSION_R28.jsonl"
+mkdir -p "$(dirname "$session_r28_file")"
+: > "$session_r28_file"
+
+TOOL_R28_Q="toolu_r28_question"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r28_file" "$(user_prompt_line "$SESSION_R28" "/tmp/private-parent/project-r28" "secret-r28-prompt" "user-r28-1")"
+sleep 0.4
+R28_VARIANT_LINE=$(assistant_tool_line "$SESSION_R28" "/tmp/private-parent/project-r28" "AskUserQuestion" "$TOOL_R28_Q" '{"questions":[{"question":"secret-r28-question"}]}' "assistant-r28-question" | sed 's/"type":"assistant"/"type" : "assistant"/')
+append_json_line "$session_r28_file" "$R28_VARIANT_LINE"
+wait_for_event_count 1
+sleep 0.3
+
+assert_contains "claude|question_requested|$SESSION_R28|$TOOL_R28_Q|"
+assert_contains 'Claude Code 向你提出了问题，请返回会话回答。 项目：project-r28。'
+assert_not_contains 'secret-r28-question'
+assert_not_contains "claude|turn_complete|$SESSION_R28|"
+assert_event_count 1 "question event from the whitespace-variant assistant record"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run29: Records with isSidechain as the string "true" and files under
+# subagents/ must be ignored (no question/plan notification). A subsequent
+# normal main-session ExitPlanMode still notifies, proving the watcher is live.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run29-projects"
+session_r29_file="$PROJECTS_DIR/project-r29/$SESSION_R29.jsonl"
+session_r29_subagent_file="$PROJECTS_DIR/project-r29/$SESSION_R29/subagents/agent-r29.jsonl"
+mkdir -p "$(dirname "$session_r29_file")" "$(dirname "$session_r29_subagent_file")"
+: > "$session_r29_file"
+: > "$session_r29_subagent_file"
+
+R29_SIDECHAIN_STRING='"true"'
+TOOL_R29_SIDE_P="toolu_r29_side_plan"
+TOOL_R29_SIDE_Q="toolu_r29_side_question"
+TOOL_R29_SUB_P="toolu_r29_subagent_plan"
+TOOL_R29_SUB_Q="toolu_r29_subagent_question"
+TOOL_R29_MAIN_P="toolu_r29_main_plan"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r29_file" "$(assistant_tool_line "$SESSION_R29" "/tmp/private-parent/project-r29" "ExitPlanMode" "$TOOL_R29_SIDE_P" '{"plan":"secret-r29-side-plan"}' "assistant-r29-side-plan" "$R29_SIDECHAIN_STRING")"
+append_json_line "$session_r29_file" "$(assistant_tool_line "$SESSION_R29" "/tmp/private-parent/project-r29" "AskUserQuestion" "$TOOL_R29_SIDE_Q" '{"questions":[{"question":"secret-r29-side-question"}]}' "assistant-r29-side-question" "$R29_SIDECHAIN_STRING")"
+
+append_json_line "$session_r29_subagent_file" "$(assistant_tool_line "$SESSION_R29" "/tmp/private-parent/project-r29" "ExitPlanMode" "$TOOL_R29_SUB_P" '{"plan":"secret-r29-subagent-plan"}' "assistant-r29-subagent-plan" false)"
+append_json_line "$session_r29_subagent_file" "$(assistant_tool_line "$SESSION_R29" "/tmp/private-parent/project-r29" "AskUserQuestion" "$TOOL_R29_SUB_Q" '{"questions":[{"question":"secret-r29-subagent-question"}]}' "assistant-r29-subagent-question" false)"
+sleep 0.6
+
+assert_event_count 0 "events from string-sidechain and subagent-file questions/plans"
+assert_not_contains 'secret-r29-side-plan'
+assert_not_contains 'secret-r29-side-question'
+assert_not_contains 'secret-r29-subagent-plan'
+assert_not_contains 'secret-r29-subagent-question'
+
+append_json_line "$session_r29_file" "$(assistant_tool_line "$SESSION_R29" "/tmp/private-parent/project-r29" "ExitPlanMode" "$TOOL_R29_MAIN_P" '{"plan":"secret-r29-main-plan"}' "assistant-r29-main-plan" false)"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|plan_approval_requested|$SESSION_R29|$TOOL_R29_MAIN_P|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R29|$TOOL_R29_SIDE_P|"
+assert_not_contains "claude|question_requested|$SESSION_R29|$TOOL_R29_SIDE_Q|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R29|$TOOL_R29_SUB_P|"
+assert_not_contains "claude|question_requested|$SESSION_R29|$TOOL_R29_SUB_Q|"
+assert_not_contains 'secret-r29-main-plan'
+assert_event_count 1 "only the main-session ExitPlanMode notifies"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run30: Assistant text that merely mentions AskUserQuestion/ExitPlanMode is
+# not a tool_use and must not trigger waiting notifications. The turn still
+# completes normally.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run30-projects"
+session_r30_file="$PROJECTS_DIR/project-r30/$SESSION_R30.jsonl"
+mkdir -p "$(dirname "$session_r30_file")"
+: > "$session_r30_file"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r30_file" "$(user_prompt_line "$SESSION_R30" "/tmp/private-parent/project-r30" "secret-r30-prompt" "user-r30-1")"
+R30_TEXT_LINE=$(printf '{"type":"assistant","isSidechain":false,"sessionId":"%s","cwd":"%s","message":{"role":"assistant","content":[{"type":"text","text":"I will not call AskUserQuestion or ExitPlanMode secret-r30-text"}],"stop_reason":"tool_use"},"uuid":"assistant-r30-text"}' \
+    "$SESSION_R30" "/tmp/private-parent/project-r30")
+append_json_line "$session_r30_file" "$R30_TEXT_LINE"
+sleep 0.5
+assert_event_count 0 "no waiting notification for a text-only mention of tool names"
+assert_not_contains "claude|question_requested|$SESSION_R30|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R30|"
+
+append_json_line "$session_r30_file" "$(assistant_end_line "$SESSION_R30" "/tmp/private-parent/project-r30" "r30-final")"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|turn_complete|$SESSION_R30|r30-final|"
+assert_not_contains "claude|question_requested|$SESSION_R30|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R30|"
+assert_not_contains 'secret-r30-text'
+assert_not_contains 'secret-r30-prompt'
+assert_message_not_contains "$SESSION_R30"
+assert_event_count 1 "one turn_complete for a text-only tool-name mention"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run31: A question tool_use with stop_reason=end_turn followed by a
+# system turn_duration must produce only question_requested, never a
+# turn_complete. The final normal end_turn completes the turn once.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run31-projects"
+session_r31_file="$PROJECTS_DIR/project-r31/$SESSION_R31.jsonl"
+mkdir -p "$(dirname "$session_r31_file")"
+: > "$session_r31_file"
+
+TOOL_R31_Q="toolu_r31_question"
+R31_Q_BODY="secret-r31-question-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r31_file" "$(user_prompt_line "$SESSION_R31" "/tmp/private-parent/project-r31" "secret-r31-prompt" "user-r31-1")"
+append_json_line "$session_r31_file" "$(assistant_tool_end_turn_line "$SESSION_R31" "/tmp/private-parent/project-r31" "AskUserQuestion" "$TOOL_R31_Q" "{\"questions\":[{\"question\":\"$R31_Q_BODY\"}]}" "assistant-r31-question-end")"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|question_requested|$SESSION_R31|$TOOL_R31_Q|"
+assert_not_contains "claude|turn_complete|$SESSION_R31|"
+
+append_json_line "$session_r31_file" "$(system_turn_duration_line "$SESSION_R31" "/tmp/private-parent/project-r31" "system-r31-duration")"
+sleep 0.5
+assert_event_count 1 "turn_duration after an end_turn question adds no completion"
+assert_not_contains "claude|turn_complete|$SESSION_R31|"
+assert_not_contains "$R31_Q_BODY"
+
+append_json_line "$session_r31_file" "$(assistant_end_line "$SESSION_R31" "/tmp/private-parent/project-r31" "r31-final")"
+wait_for_event_count 2
+sleep 0.3
+assert_contains "claude|turn_complete|$SESSION_R31|r31-final|"
+assert_not_contains "claude|turn_complete|$SESSION_R31|system-r31-duration|"
+assert_message_not_contains "$SESSION_R31"
+assert_event_count 2 "question waiting notification plus one final turn_complete"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run32: The same turn_duration suppression holds for an ExitPlanMode
+# tool_use with stop_reason=end_turn; the final end_turn completes once.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run32-projects"
+session_r32_file="$PROJECTS_DIR/project-r32/$SESSION_R32.jsonl"
+mkdir -p "$(dirname "$session_r32_file")"
+: > "$session_r32_file"
+
+TOOL_R32_P="toolu_r32_plan"
+R32_P_BODY="secret-r32-plan-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r32_file" "$(user_prompt_line "$SESSION_R32" "/tmp/private-parent/project-r32" "secret-r32-prompt" "user-r32-1")"
+append_json_line "$session_r32_file" "$(assistant_tool_end_turn_line "$SESSION_R32" "/tmp/private-parent/project-r32" "ExitPlanMode" "$TOOL_R32_P" "{\"plan\":\"$R32_P_BODY\"}" "assistant-r32-plan-end")"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|plan_approval_requested|$SESSION_R32|$TOOL_R32_P|"
+assert_not_contains "claude|turn_complete|$SESSION_R32|"
+
+append_json_line "$session_r32_file" "$(system_turn_duration_line "$SESSION_R32" "/tmp/private-parent/project-r32" "system-r32-duration")"
+sleep 0.5
+assert_event_count 1 "turn_duration after an end_turn plan approval adds no completion"
+assert_not_contains "claude|turn_complete|$SESSION_R32|"
+assert_not_contains "$R32_P_BODY"
+
+append_json_line "$session_r32_file" "$(assistant_end_line "$SESSION_R32" "/tmp/private-parent/project-r32" "r32-final")"
+wait_for_event_count 2
+sleep 0.3
+assert_contains "claude|turn_complete|$SESSION_R32|r32-final|"
+assert_not_contains "claude|turn_complete|$SESSION_R32|system-r32-duration|"
+assert_message_not_contains "$SESSION_R32"
+assert_event_count 2 "plan waiting notification plus one final turn_complete"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run33: A waiting tool_use with an empty id falls back to the assistant
+# record uuid as the event id. The question body must not leak.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run33-projects"
+session_r33_file="$PROJECTS_DIR/project-r33/$SESSION_R33.jsonl"
+mkdir -p "$(dirname "$session_r33_file")"
+: > "$session_r33_file"
+
+R33_FALLBACK_UUID="assistant-r33-fallback-unique"
+R33_Q_BODY="secret-r33-question-body"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r33_file" "$(user_prompt_line "$SESSION_R33" "/tmp/private-parent/project-r33" "secret-r33-prompt" "user-r33-1")"
+append_json_line "$session_r33_file" "$(assistant_tool_line "$SESSION_R33" "/tmp/private-parent/project-r33" "AskUserQuestion" "" "{\"questions\":[{\"question\":\"$R33_Q_BODY\"}]}" "$R33_FALLBACK_UUID")"
+wait_for_event_count 1
+sleep 0.3
+
+assert_contains "claude|question_requested|$SESSION_R33|$R33_FALLBACK_UUID|"
+if ! awk -F'|' -v sid="$SESSION_R33" -v uid="$R33_FALLBACK_UUID" \
+    '$2 == "question_requested" && $3 == sid && $4 == uid { found = 1 } END { exit !found }' \
+    "$EVENT_LOG"; then
+    echo "Expected question_requested event_id to fall back to uuid '$R33_FALLBACK_UUID'." >&2
+    cat "$EVENT_LOG" >&2
+    exit 1
+fi
+assert_not_contains "$R33_Q_BODY"
+assert_not_contains "claude|turn_complete|$SESSION_R33|"
+assert_message_not_contains "$R33_Q_BODY"
+assert_message_not_contains "$SESSION_R33"
+assert_message_not_contains "$R33_FALLBACK_UUID"
+assert_event_count 1 "question event with uuid fallback for an empty tool id"
 stop_watcher
 
 echo "claude watcher replay test passed."

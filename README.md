@@ -12,7 +12,7 @@
 ## 功能
 
 - 监测 Codex 主会话的提问、完成、中断和失败事件
-- 监测 Claude Code 主会话的一轮完整问答结束，以及 `AskUserQuestion` 提问
+- 监测 Claude Code 主会话的一轮完整问答结束、`AskUserQuestion` 提问，以及 `ExitPlanMode` 计划审批等待
 - 多 Agent 模式下忽略内部子会话，只通知用户主会话
 - 提问通知提示返回对应会话回答，不发送问题正文
 - 通知只包含项目名，以及结束通知中的最近工具名；不发送完整命令参数、绝对路径或 session id
@@ -43,16 +43,40 @@ Claude Code 监听器读取主会话的 JSONL 文件：
 ~/.claude/projects/<项目>/<session-uuid>/subagents/agent-*.jsonl
 ```
 
-Claude Code 只在以下两类场景发送通知：
+Claude Code 在以下三类场景发送通知：
 
 1. **一轮完整问答结束**：记录中出现 `assistant.message.stop_reason=end_turn`，或 `system.subtype=turn_duration`。如果当前轮仍有异步启动的子 agent 在运行，则延后到它们全部结束后的最终回答再通知；通过 `SendMessage` 恢复的子 agent 也会重新视为挂起，直到它再次停止，完成通知继续延后；同一轮只通知一次。
-2. **Claude 向用户提问**：记录中出现 `AskUserQuestion`。
+2. **Claude 向用户提问**：主会话的 assistant 消息中出现 `tool_use`（`name=AskUserQuestion`），发送 `question_requested` 通知。该工具会阻塞等待用户在问题对话框中选择结构化选项或自由输入，普通子 agent 不可用；用户的回答在后续 user 消息中记录为匹配的 `tool_result`。
+3. **Claude 请求确认计划**：计划模式下出现 `ExitPlanMode` 的 `tool_use`，阻塞等待用户批准或拒绝计划，发送 `plan_approval_requested` 通知。
+
+提问与计划审批通知的判定规则：
+
+- 只识别主会话文件新增记录中的真实 `tool_use`，排除子 agent 文件、`isSidechain` 记录，以及工具 schema 或文本中引用的名称
+- 同一问题或同一次审批只通知一次
+- 如果同一批记录中已经存在匹配的 `tool_result`（表示已回答、已审批或已自动继续），则不发送过期通知
+- 中断回合之后迟到的提问或审批不发送通知
+- 通知正文只包含项目名，不包含问题正文、选项、计划正文、工具参数、绝对路径、session id 或 tool id
 
 中断（`[Request interrupted by user]`）**不发送通知**：Claude Code 的主会话会记录中断，但监听器按设计只抑制该轮的完成通知，不产生 `turn_interrupted`/`turn_failed` 事件；中断后继续提问会作为新一轮正常通知。监听器只把用户输入（`promptSource=typed` 或 `queued`，或 `origin.kind=human`）的记录视为新一轮开始；后台任务通知、系统提醒和斜杠命令输出不会触发完成通知。
 
-**权限审批不在监听范围内。** Claude Code 等待工具授权（权限审批弹窗）时不属于 `AskUserQuestion`，也不会写入上述主会话事件，因此不会发送飞书通知。如果用户等待的是工具授权，本工具不会有提醒。
+**纯文本提问不属于 `AskUserQuestion`。** 如果 Claude 以普通文本向用户提问并正常结束回合，只会按 `turn_complete` 发送完成通知。本工具只负责监听通知，无法替模型触发提问；是否使用 `AskUserQuestion` 由 Claude Code/模型决定，也可以使用 plan 模式触发 `ExitPlanMode` 审批。
 
-通知正文只包含项目名，以及结束通知中的最近一次工具名；不包含提问正文、工具参数、绝对路径或 session id。
+**权限审批不在监听范围内。** Claude Code 等待工具授权（权限审批弹窗）时不属于 `AskUserQuestion` 或 `ExitPlanMode`，也不会写入上述主会话事件，因此不会发送飞书通知。如果用户等待的是工具授权，本工具不会有提醒。
+
+通知正文只包含项目名，以及结束通知中的最近一次工具名；不包含提问正文、选项、计划正文、工具参数、绝对路径或 session id。
+
+### Claude 中途提问与不回复自动继续
+
+Claude 的 `AskUserQuestion` 默认会一直等待用户回答。Claude Code 支持通过用户级设置让问题在空闲超时后自动继续：
+
+- 配置位置：`~/.claude/settings.json` 顶层的 `askUserQuestionTimeout`；在受支持的终端/本地会话中，通过用户级 `~/.claude/settings.json` 或 managed 设置生效。项目级 `.claude/settings.json` / `.claude/settings.local.json` 会被忽略；Cloud sessions、Cowork 等不读取用户设置的场景不适用
+- 可选值：`"60s"`、`"5m"`、`"10m"`、`"never"`，默认值为 `"never"`
+- 空闲达到设定时间后，问题对话框会以当前选择继续，并告知 Claude 用户未回答、按其判断继续
+- 也可通过 `/config` 中的 “Question auto-continue timeout” 调整
+- 适用范围与限制：适用于终端内带选项的 `AskUserQuestion` 问题，不适用于 `ExitPlanMode` 计划审批或权限审批；后台会话、Remote Control、screen reader 等场景不适用
+- 桌面/Web App 可能有自身的等待/继续行为；在终端未设置超时（默认 `"never"`）时不会自动继续
+
+使用本工具监听无需修改 `~/.claude/settings.json`；如需“不回复也自动继续”，再按需配置上述超时。
 
 ## 使用前提
 
@@ -252,7 +276,7 @@ chmod +x ./bin/ai-assistant-notify ./scripts/test.sh ./scripts/tests/test_*.sh
 - `status` 中对应监听器是否显示 `running`
 - `status` 的 `Core events` 是否为 `unconfirmed` 或 `unavailable`
 - 运行日志里是否出现 `notification sent watcher=codex type=turn_complete`
-- 运行日志里是否出现 `notification sent watcher=claude type=turn_complete` 或 `notification sent watcher=claude type=question_requested`
+- 运行日志里是否出现 `notification sent watcher=claude type=turn_complete`、`notification sent watcher=claude type=question_requested` 或 `notification sent watcher=claude type=plan_approval_requested`
 - `test-notify` 成功但真实对话没有通知时，优先检查运行日志和会话数据
 
 Claude Code 相关检查：
@@ -266,8 +290,11 @@ Claude Code 相关检查：
 - 若某个异步子 agent 没有发出结束记录，当前轮的完成通知会保持延后；发送新的提问会开始新一轮跟踪
 - `status` 中 `Claude` 行的数据源是否为 `projects_jsonl`
 - `status` 中 Claude 的 `Core events` 是否正常
-- 是否在等待权限审批。权限审批弹窗不写入 `AskUserQuestion` 事件，因此不会通知
-- 是否在等待 `AskUserQuestion`。只有这种提问会触发提问通知
+- 是否在等待权限审批。权限审批弹窗不写入 `AskUserQuestion` 或 `ExitPlanMode` 事件，因此不会通知
+- 是否在等待 `AskUserQuestion` 或 `ExitPlanMode`。只有这两种工具等待会触发提问/计划审批通知
+- 是否希望不回复时自动继续。可查看 `~/.claude/settings.json` 顶层的 `askUserQuestionTimeout`（也可通过 `/config` 的 “Question auto-continue timeout” 调整）；未配置时默认为 `"never"`，问题会一直等待。该设置仅对终端内带选项的 `AskUserQuestion` 问题生效，不适用于 `ExitPlanMode`、权限审批，且项目级设置无效
+- 若 Claude 以纯文本提问并结束回合，只按 `turn_complete` 通知，不要期待 `question_requested`
+- 计划审批等待的通知正文只包含项目名，不包含计划正文；若收到 `plan_approval_requested`，请回到对应项目会话确认计划
 
 Codex 相关检查：
 
