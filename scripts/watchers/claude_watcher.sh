@@ -166,11 +166,6 @@ claude_session_file_has_events() {
     local installed_version="$2"
 
     jq -nRr --arg version "$installed_version" '
-        def text_of:
-            if (.message.content? | type) == "string" then .message.content
-            elif (.message.content? | type) == "array" then
-                ([.message.content[]? | select(.type == "text") | (.text // "")] | join("\n"))
-            else "" end;
         def is_user_question:
             .type == "user"
             and ((.isMeta // false) != true)
@@ -179,8 +174,7 @@ claude_session_file_has_events() {
                 or ((.origin.kind? // "") == "human"))
             and ((.message.content? | type) == "string"
                 or (((.message.content? | type) == "array")
-                    and (any(.message.content[]?; .type == "tool_result") | not)))
-            and ((text_of | contains("[Request interrupted by user")) | not);
+                    and (any(.message.content[]?; .type == "tool_result") | not)));
         reduce inputs as $raw (
             { seen: false, found: false };
             (($raw | fromjson?) // {}) as $event
@@ -268,10 +262,10 @@ watch_projects_jsonl() {
     declare -A claude_active_turn=()
     declare -A claude_notified_turn=()
     declare -A claude_last_tool=()
-    declare -A claude_wait_notified=()
-    declare -A claude_pending_wait_cwd=()
+    # 已见 ID 用于去重，未解决的等待在通知发出后仍保留，待发队列仅保留一批。
+    declare -A claude_seen_waits=()
+    declare -A claude_open_wait_cwd=()
     declare -a claude_pending_wait_order=()
-    declare -A claude_wait_blocks_complete=()
     declare -A claude_interrupted=()
     declare -A claude_generation=()
     declare -A claude_pending_agents=()
@@ -382,20 +376,25 @@ watch_projects_jsonl() {
         done
     }
 
-    claude_clear_pending_waits_for_session() {
+    claude_has_open_waits() {
         local session_id="$1"
         local key
-        local -a wait_keys=()
 
-        if [ "${#claude_pending_wait_cwd[@]}" -gt 0 ]; then
-            wait_keys=("${!claude_pending_wait_cwd[@]}")
-        fi
-
-        for key in "${wait_keys[@]}"; do
+        for key in "${!claude_open_wait_cwd[@]}"; do
             case "$key" in
-                "question|${session_id}|"*|"plan|${session_id}|"*)
-                    unset "claude_pending_wait_cwd[$key]"
-                    ;;
+                "${session_id}|"*) return 0 ;;
+            esac
+        done
+        return 1
+    }
+
+    claude_clear_open_waits() {
+        local session_id="$1"
+        local key
+
+        for key in "${!claude_open_wait_cwd[@]}"; do
+            case "$key" in
+                "${session_id}|"*) unset "claude_open_wait_cwd[$key]" ;;
             esac
         done
     }
@@ -403,7 +402,7 @@ watch_projects_jsonl() {
     claude_mark_tool_result() {
         local session_id="$1"
         local tool_ids="$2"
-        local tool_id question_key plan_key matched_wait=0
+        local tool_id
         local -a result_tool_ids=()
 
         [ -n "$tool_ids" ] || return 0
@@ -411,47 +410,24 @@ watch_projects_jsonl() {
 
         for tool_id in "${result_tool_ids[@]}"; do
             [ -n "$tool_id" ] || continue
-            question_key="question|${session_id}|${tool_id}"
-            plan_key="plan|${session_id}|${tool_id}"
-            if [ -n "${claude_pending_wait_cwd[$question_key]+set}" ] || \
-                [ -n "${claude_pending_wait_cwd[$plan_key]+set}" ] || \
-                [ -n "${claude_wait_notified[$question_key]:-}" ] || \
-                [ -n "${claude_wait_notified[$plan_key]:-}" ]; then
-                matched_wait=1
-            fi
-            unset "claude_pending_wait_cwd[$question_key]"
-            unset "claude_pending_wait_cwd[$plan_key]"
+            unset "claude_open_wait_cwd[${session_id}|${tool_id}]"
         done
-
-        if [ "$matched_wait" -eq 1 ]; then
-            unset "claude_wait_blocks_complete[$session_id]"
-        fi
     }
 
     claude_flush_pending_waits() {
         local notify_callback="$1"
-        local key wait_kind wait_session wait_tool_id wait_cwd
+        local item key wait_kind wait_session wait_tool_id wait_cwd
 
         if [ "${#claude_pending_wait_order[@]}" -gt 0 ]; then
-            for key in "${claude_pending_wait_order[@]}"; do
-                [ -n "$key" ] || continue
-                # Pending entry was answered, suppressed by an interrupt, or
-                # cleared by a file reset in the meantime.
-                if [ -z "${claude_pending_wait_cwd[$key]+set}" ]; then
+            for item in "${claude_pending_wait_order[@]}"; do
+                key="${item#*|}"
+                # 同批已回答、回合已结束或文件已重置的等待无需再提醒。
+                if [ -z "${claude_open_wait_cwd[$key]+set}" ]; then
                     continue
                 fi
-                wait_cwd="${claude_pending_wait_cwd[$key]}"
-                unset "claude_pending_wait_cwd[$key]"
+                wait_cwd="${claude_open_wait_cwd[$key]}"
 
-                IFS='|' read -r wait_kind wait_session wait_tool_id <<< "$key"
-                if [ -n "${claude_interrupted[$wait_session]:-}" ]; then
-                    continue
-                fi
-                if [ -n "${claude_wait_notified[$key]:-}" ]; then
-                    continue
-                fi
-
-                claude_wait_notified["$key"]=1
+                IFS='|' read -r wait_kind wait_session wait_tool_id <<< "$item"
                 case "$wait_kind" in
                     plan)
                         claude_emit_plan_approval_requested \
@@ -501,8 +477,7 @@ watch_projects_jsonl() {
 
         claude_clear_agent_candidates_for_session "$session_id"
         claude_clear_send_candidates_for_session "$session_id"
-        claude_clear_pending_waits_for_session "$session_id"
-        unset "claude_wait_blocks_complete[$session_id]"
+        claude_clear_open_waits "$session_id"
         unset "claude_interrupted[$session_id]"
     }
 
@@ -526,7 +501,7 @@ watch_projects_jsonl() {
         local file_path="$1"
         local line="$2"
         local is_sidechain event_type subtype stop_reason session_id cwd uuid
-        local content_kind has_tool_result text wait_uses tool_result_ids last_tool prompt_source origin_kind is_meta projected
+        local content_kind has_tool_result is_interrupt wait_uses tool_result_ids last_tool prompt_source origin_kind is_meta projected
         local async_launches notif_pairs agent_tool_ids tool_id
         local send_tool_ids send_resumes
         local launch_item launch_tool_id launch_agent_id launch_generation candidate_key agent_tool_id
@@ -643,15 +618,11 @@ watch_projects_jsonl() {
                     then any(.message.content[]?; .type == "tool_result")
                     else false end
                 ),
-                text: (
-                    if (.message.content? | type) == "string" then
-                        # 仅真正任务通知的正文可能很大；只在下游用 jq 提取 id，不进入 bash。
-                        if is_task_notification_record and (.message.content | contains("<task-notification>")) then ""
-                        else .message.content end
-                    elif (.message.content? | type) == "array" then
-                        ([.message.content[]? | select(.type == "text") | (.text // "")] | join(" ")) as $joined
-                        | if is_task_notification_record and ($joined | contains("<task-notification>")) then "" else $joined end
-                    else "" end
+                is_interrupt: (
+                    .type == "user" and
+                    (.message.content? | if type == "array" and length == 1 and .[0].type? == "text"
+                        then .[0].text else . end
+                     | . == "[Request interrupted by user]" or . == "[Request interrupted by user for tool use]")
                 ),
                 wait_uses: wait_uses,
                 tool_result_ids: tool_result_ids,
@@ -666,7 +637,7 @@ watch_projects_jsonl() {
                 send_resumes: collect_send_resumes
               }
             | [ .is_sidechain, .type, .subtype, .stop_reason, .session_id, .cwd, .uuid,
-                .content_kind, .has_tool_result, .text, .wait_uses, .tool_result_ids, .last_tool,
+                .content_kind, .has_tool_result, .is_interrupt, .wait_uses, .tool_result_ids, .last_tool,
                 .prompt_source, .origin_kind, .is_meta,
                 .agent_tool_ids, .async_launches, .notif_pairs, .send_tool_ids, .send_resumes ]
             | map(tostring | gsub("[\r\n\t\u001f]"; " ")) | join("\u001f")
@@ -674,7 +645,7 @@ watch_projects_jsonl() {
         [ -n "$projected" ] || return 0
 
         IFS=$'\x1f' read -r is_sidechain event_type subtype stop_reason session_id cwd uuid \
-            content_kind has_tool_result text wait_uses tool_result_ids last_tool prompt_source origin_kind is_meta \
+            content_kind has_tool_result is_interrupt wait_uses tool_result_ids last_tool prompt_source origin_kind is_meta \
             agent_tool_ids async_launches notif_pairs send_tool_ids send_resumes <<< "$projected" || true
 
         if [ "$is_sidechain" = "true" ]; then
@@ -760,12 +731,13 @@ watch_projects_jsonl() {
                     done
                 fi
 
-                if [[ "$text" == *"[Request interrupted by user"* ]]; then
+                # 明确标为用户输入的内容即使原样引用中断标记，也应开启新回合。
+                if [ "$is_interrupt" = "true" ] && [ "$prompt_source" != "typed" ] && \
+                    [ "$prompt_source" != "queued" ] && [ "$origin_kind" != "human" ]; then
                     claude_active_turn["$session_id"]=0
                     claude_notified_turn["$session_id"]=1
                     claude_interrupted["$session_id"]=1
-                    claude_clear_pending_waits_for_session "$session_id"
-                    unset "claude_wait_blocks_complete[$session_id]"
+                    claude_clear_open_waits "$session_id"
                     return 0
                 fi
 
@@ -793,7 +765,7 @@ watch_projects_jsonl() {
                 claude_active_turn["$session_id"]=1
                 claude_notified_turn["$session_id"]=0
                 unset "claude_interrupted[$session_id]"
-                unset "claude_wait_blocks_complete[$session_id]"
+                claude_clear_open_waits "$session_id"
                 unset "claude_last_tool[$session_id]"
                 ;;
             assistant)
@@ -816,9 +788,6 @@ watch_projects_jsonl() {
 
                 if [ -n "$wait_uses" ]; then
                     had_wait_tool=1
-                    if [ -z "${claude_interrupted[$session_id]:-}" ]; then
-                        claude_wait_blocks_complete["$session_id"]=1
-                    fi
                     IFS=',' read -r -a wait_items <<< "$wait_uses"
                     for wait_item in "${wait_items[@]}"; do
                         [ -n "$wait_item" ] || continue
@@ -829,16 +798,14 @@ watch_projects_jsonl() {
                         if [ -n "${claude_interrupted[$session_id]:-}" ]; then
                             continue
                         fi
-                        wait_key="${wait_kind}|${session_id}|${tool_id}"
-                        if [ -n "${claude_wait_notified[$wait_key]:-}" ]; then
+                        wait_key="${session_id}|${tool_id}"
+                        if [ -n "${claude_seen_waits[$wait_key]:-}" ]; then
                             continue
                         fi
-                        if [ -n "${claude_pending_wait_cwd[$wait_key]+set}" ]; then
-                            continue
-                        fi
-                        # 先挂起，等本轮所有新增行处理完再统一确认未被 tool_result 回答。
-                        claude_pending_wait_cwd["$wait_key"]="$cwd"
-                        claude_pending_wait_order[${#claude_pending_wait_order[@]}]="$wait_key"
+                        # 即使同批就收到结果，也不能让重放的调用再次阻塞完成。
+                        claude_seen_waits["$wait_key"]=1
+                        claude_open_wait_cwd["$wait_key"]="$cwd"
+                        claude_pending_wait_order+=("${wait_kind}|${wait_key}")
                     done
                 fi
 
@@ -846,22 +813,18 @@ watch_projects_jsonl() {
                     claude_last_tool["$session_id"]="$last_tool"
                 fi
 
-                # 后续正常（不含等待工具）的 end_turn 结束等待阻塞，仍可完成一次通知。
                 if [ "$had_wait_tool" -eq 0 ] && [ "$stop_reason" = "end_turn" ]; then
-                    unset "claude_wait_blocks_complete[$session_id]"
-                fi
-
-                if [ "$had_wait_tool" -eq 0 ] && \
-                    [ "$stop_reason" = "end_turn" ] && \
-                    [ -z "${claude_wait_blocks_complete[$session_id]:-}" ] && \
-                    [ "${claude_active_turn[$session_id]:-0}" = "1" ] && \
-                    [ "${claude_notified_turn[$session_id]:-0}" = "0" ]; then
                     pending_count=$(claude_pending_count_current_generation \
                         "$session_id" \
                         "${claude_generation[$session_id]:-0}")
                     if [ "$pending_count" -gt 0 ]; then
                         append_log "$runtime_log" "claude_watcher defer turn_complete file=$file_path pending_agents=$pending_count"
-                    else
+                        return 0
+                    fi
+                    # 只有最终回答才结束等待；子 agent 尚未结束时保留等待项。
+                    claude_clear_open_waits "$session_id"
+                    if [ "${claude_active_turn[$session_id]:-0}" = "1" ] && \
+                        [ "${claude_notified_turn[$session_id]:-0}" = "0" ]; then
                         claude_emit_turn_complete \
                             "$notify_callback" \
                             "$session_id" \
@@ -875,9 +838,9 @@ watch_projects_jsonl() {
                 ;;
             system)
                 if [ "$subtype" = "turn_duration" ] && \
-                    [ -z "${claude_wait_blocks_complete[$session_id]:-}" ] && \
                     [ "${claude_active_turn[$session_id]:-0}" = "1" ] && \
-                    [ "${claude_notified_turn[$session_id]:-0}" = "0" ]; then
+                    [ "${claude_notified_turn[$session_id]:-0}" = "0" ] && \
+                    ! claude_has_open_waits "$session_id"; then
                     pending_count=$(claude_pending_count_current_generation \
                         "$session_id" \
                         "${claude_generation[$session_id]:-0}")

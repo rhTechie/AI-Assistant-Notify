@@ -476,6 +476,13 @@ SESSION_R30="cafe0015-9999-7999-8999-999999999999"
 SESSION_R31="cafe0016-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
 SESSION_R32="cafe0017-bbbb-7bbb-8bbb-bbbbbbbbbbbb"
 SESSION_R33="cafe0018-cccc-7ccc-8ccc-cccccccccccc"
+SESSION_R34="cafe0019-dddd-7ddd-8ddd-dddddddddddd"
+SESSION_R35="cafe001a-eeee-7eee-8eee-eeeeeeeeeeee"
+SESSION_R36="cafe001b-ffff-7fff-8fff-ffffffffffff"
+SESSION_R37="cafe001c-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
+SESSION_R38="cafe001d-3838-7383-8383-383838383838"
+SESSION_R39="cafe001e-3939-7393-8393-393939393939"
+SESSION_R40="cafe001f-4040-7404-8404-404040404040"
 
 # ---------------------------------------------------------------------------
 # Version detection and compatibility checks
@@ -2253,6 +2260,381 @@ assert_message_not_contains "$R33_Q_BODY"
 assert_message_not_contains "$SESSION_R33"
 assert_message_not_contains "$R33_FALLBACK_UUID"
 assert_event_count 1 "question event with uuid fallback for an empty tool id"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run34: One turn requests AskUserQuestion(A) and ExitPlanMode(B). After
+# tool_result(A) and a system turn_duration, B is still unresolved, so the
+# watcher must emit no turn_complete and keep only the two waiting
+# notifications. Once B is answered a final end_turn completes the turn once.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run34-projects"
+session_r34_file="$PROJECTS_DIR/project-r34/$SESSION_R34.jsonl"
+mkdir -p "$(dirname "$session_r34_file")"
+: > "$session_r34_file"
+
+TOOL_R34_Q="toolu_r34_question"
+TOOL_R34_P="toolu_r34_plan"
+R34_Q_BODY="secret-r34-question-body"
+R34_P_BODY="secret-r34-plan-body"
+R34_CWD="/tmp/private-parent/project-r34"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r34_file" "$(user_prompt_line "$SESSION_R34" "$R34_CWD" "secret-r34-prompt" "user-r34-1")"
+append_json_line "$session_r34_file" "$(assistant_tool_line "$SESSION_R34" "$R34_CWD" "AskUserQuestion" "$TOOL_R34_Q" "{\"questions\":[{\"question\":\"$R34_Q_BODY\"}]}" "assistant-r34-question")"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|question_requested|$SESSION_R34|$TOOL_R34_Q|"
+assert_event_count 1 "question_requested before the plan approval"
+
+append_json_line "$session_r34_file" "$(assistant_tool_line "$SESSION_R34" "$R34_CWD" "ExitPlanMode" "$TOOL_R34_P" "{\"plan\":\"$R34_P_BODY\"}" "assistant-r34-plan")"
+wait_for_event_count 2
+sleep 0.3
+assert_contains "claude|plan_approval_requested|$SESSION_R34|$TOOL_R34_P|"
+assert_not_contains "claude|turn_complete|$SESSION_R34|"
+assert_not_contains '/tmp/private-parent'
+assert_event_count 2 "both waiting notifications with no completion"
+
+# Answering only A must not release the block held by the pending plan B.
+append_json_line "$session_r34_file" "$(tool_result_text_line "$SESSION_R34" "$R34_CWD" "$TOOL_R34_Q" "Answer: option A" "r34-answer-q")"
+sleep 0.5
+assert_not_contains "claude|turn_complete|$SESSION_R34|"
+assert_event_count 2 "answering A alone keeps both waiting notifications"
+
+# turn_duration arrives while plan B is still unresolved: no turn_complete.
+append_json_line "$session_r34_file" "$(system_turn_duration_line "$SESSION_R34" "$R34_CWD" "system-r34-duration")"
+sleep 0.5
+assert_not_contains "claude|turn_complete|$SESSION_R34|"
+assert_not_contains "claude|turn_complete|$SESSION_R34|system-r34-duration|"
+assert_event_count 2 "no turn_complete while ExitPlanMode B is unresolved"
+assert_not_contains "$R34_Q_BODY"
+assert_not_contains "$R34_P_BODY"
+assert_not_contains 'secret-r34-prompt'
+assert_not_contains '/tmp/private-parent'
+assert_message_not_contains "$SESSION_R34"
+assert_message_not_contains "$TOOL_R34_Q"
+assert_message_not_contains "$TOOL_R34_P"
+assert_message_not_contains '/tmp/private-parent'
+
+# Resolve B and end the turn: exactly one completion.
+append_json_line "$session_r34_file" "$(tool_result_text_line "$SESSION_R34" "$R34_CWD" "$TOOL_R34_P" "User approved the plan" "r34-answer-p")"
+append_json_line "$session_r34_file" "$(assistant_end_line "$SESSION_R34" "$R34_CWD" "r34-final")"
+wait_for_event_count 3
+sleep 0.3
+assert_contains "claude|turn_complete|$SESSION_R34|r34-final|"
+assert_event_count 3 "one final turn_complete after both waiting tools are answered"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run35: A was notified and answered first, then the turn starts waiting on
+# ExitPlanMode(B). A duplicate tool_result for the already answered A must not
+# release B's block; a subsequent turn_duration must not emit turn_complete.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run35-projects"
+session_r35_file="$PROJECTS_DIR/project-r35/$SESSION_R35.jsonl"
+mkdir -p "$(dirname "$session_r35_file")"
+: > "$session_r35_file"
+
+TOOL_R35_Q="toolu_r35_question"
+TOOL_R35_P="toolu_r35_plan"
+R35_Q_BODY="secret-r35-question-body"
+R35_P_BODY="secret-r35-plan-body"
+R35_CWD="/tmp/private-parent/project-r35"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r35_file" "$(user_prompt_line "$SESSION_R35" "$R35_CWD" "secret-r35-prompt" "user-r35-1")"
+append_json_line "$session_r35_file" "$(assistant_tool_line "$SESSION_R35" "$R35_CWD" "AskUserQuestion" "$TOOL_R35_Q" "{\"questions\":[{\"question\":\"$R35_Q_BODY\"}]}" "assistant-r35-question")"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|question_requested|$SESSION_R35|$TOOL_R35_Q|"
+assert_event_count 1 "question_requested for A"
+
+# Answer A before the plan approval starts waiting.
+append_json_line "$session_r35_file" "$(tool_result_text_line "$SESSION_R35" "$R35_CWD" "$TOOL_R35_Q" "Answer: option A" "r35-answer-q")"
+sleep 0.4
+assert_not_contains "claude|turn_complete|$SESSION_R35|"
+assert_event_count 1 "answered A adds no event"
+
+append_json_line "$session_r35_file" "$(assistant_tool_line "$SESSION_R35" "$R35_CWD" "ExitPlanMode" "$TOOL_R35_P" "{\"plan\":\"$R35_P_BODY\"}" "assistant-r35-plan")"
+wait_for_event_count 2
+sleep 0.3
+assert_contains "claude|plan_approval_requested|$SESSION_R35|$TOOL_R35_P|"
+assert_event_count 2 "plan approval waiting notification for B"
+
+# Duplicate tool_result for the already answered A must not unblock B.
+append_json_line "$session_r35_file" "$(tool_result_text_line "$SESSION_R35" "$R35_CWD" "$TOOL_R35_Q" "Answer: option A duplicated" "r35-answer-q-dup")"
+sleep 0.5
+assert_not_contains "claude|turn_complete|$SESSION_R35|"
+assert_event_count 2 "duplicate tool_result(A) keeps B's waiting notification"
+
+append_json_line "$session_r35_file" "$(system_turn_duration_line "$SESSION_R35" "$R35_CWD" "system-r35-duration")"
+sleep 0.5
+assert_not_contains "claude|turn_complete|$SESSION_R35|"
+assert_not_contains "claude|turn_complete|$SESSION_R35|system-r35-duration|"
+assert_event_count 2 "no turn_complete while ExitPlanMode B is unresolved after duplicate result(A)"
+assert_not_contains "$R35_Q_BODY"
+assert_not_contains "$R35_P_BODY"
+assert_not_contains 'secret-r35-prompt'
+assert_not_contains '/tmp/private-parent'
+assert_message_not_contains "$SESSION_R35"
+assert_message_not_contains "$TOOL_R35_Q"
+assert_message_not_contains "$TOOL_R35_P"
+assert_message_not_contains '/tmp/private-parent'
+
+# Resolve B and end the turn: exactly one completion.
+append_json_line "$session_r35_file" "$(tool_result_text_line "$SESSION_R35" "$R35_CWD" "$TOOL_R35_P" "User approved the plan" "r35-answer-p")"
+append_json_line "$session_r35_file" "$(assistant_end_line "$SESSION_R35" "$R35_CWD" "r35-final")"
+wait_for_event_count 3
+sleep 0.3
+assert_contains "claude|turn_complete|$SESSION_R35|r35-final|"
+assert_event_count 3 "one final turn_complete after B is answered"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run36: Batch 1 user + AskUserQuestion(A) emits question_requested once.
+# Batch 2 tool_result(A) + repeated AskUserQuestion(A) + turn_duration must
+# emit one turn_complete (the 0ce722b regression) and no second
+# question_requested.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run36-projects"
+session_r36_file="$PROJECTS_DIR/project-r36/$SESSION_R36.jsonl"
+mkdir -p "$(dirname "$session_r36_file")"
+: > "$session_r36_file"
+
+TOOL_R36_Q="toolu_r36_question"
+R36_Q_BODY="secret-r36-question-body"
+R36_CWD="/tmp/private-parent/project-r36"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+R36_QUESTION_LINE=$(assistant_tool_line "$SESSION_R36" "$R36_CWD" "AskUserQuestion" "$TOOL_R36_Q" "{\"questions\":[{\"question\":\"$R36_Q_BODY\"}]}" "assistant-r36-question")
+R36_ANSWER_LINE=$(tool_result_text_line "$SESSION_R36" "$R36_CWD" "$TOOL_R36_Q" "Answer: option A" "r36-answer")
+R36_DURATION_LINE=$(system_turn_duration_line "$SESSION_R36" "$R36_CWD" "system-r36-duration")
+printf '%s\n%s\n' \
+    "$(user_prompt_line "$SESSION_R36" "$R36_CWD" "secret-r36-prompt" "user-r36-1")" \
+    "$R36_QUESTION_LINE" >> "$session_r36_file"
+wait_for_event_count 1
+sleep 0.3
+assert_contains "claude|question_requested|$SESSION_R36|$TOOL_R36_Q|"
+assert_event_count 1 "one question_requested for the first batch"
+assert_not_contains "claude|turn_complete|$SESSION_R36|"
+
+# One batch: answer A, repeat the same AskUserQuestion(A), then turn_duration.
+printf '%s\n%s\n%s\n' \
+    "$R36_ANSWER_LINE" \
+    "$R36_QUESTION_LINE" \
+    "$R36_DURATION_LINE" >> "$session_r36_file"
+sleep 0.8
+assert_contains "claude|turn_complete|$SESSION_R36|system-r36-duration|"
+if ! awk -F'|' -v sid="$SESSION_R36" -v tid="$TOOL_R36_Q" '
+    $2 == "question_requested" && $3 == sid && $4 == tid { count++ }
+    END { exit !(count == 1) }
+' "$EVENT_LOG"; then
+    echo "Expected exactly one question_requested for $TOOL_R36_Q." >&2
+    cat "$EVENT_LOG" >&2
+    exit 1
+fi
+assert_event_count 2 "one question_requested plus one turn_complete for the repeated waiting tool"
+assert_not_contains "$R36_Q_BODY"
+assert_not_contains 'secret-r36-prompt'
+assert_not_contains '/tmp/private-parent'
+assert_message_not_contains "$SESSION_R36"
+assert_message_not_contains "$TOOL_R36_Q"
+assert_message_not_contains '/tmp/private-parent'
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run37: A single batch carries user + ExitPlanMode(A) + tool_result(A) +
+# repeated ExitPlanMode(A) + end_turn. The already approved plan must not
+# later emit a stale plan_approval_requested; only one turn_complete is
+# expected.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run37-projects"
+session_r37_file="$PROJECTS_DIR/project-r37/$SESSION_R37.jsonl"
+mkdir -p "$(dirname "$session_r37_file")"
+: > "$session_r37_file"
+
+TOOL_R37_P="toolu_r37_plan"
+R37_P_BODY="secret-r37-plan-body"
+R37_CWD="/tmp/private-parent/project-r37"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+R37_PLAN_LINE=$(assistant_tool_line "$SESSION_R37" "$R37_CWD" "ExitPlanMode" "$TOOL_R37_P" "{\"plan\":\"$R37_P_BODY\"}" "assistant-r37-plan")
+R37_RESULT_LINE=$(tool_result_text_line "$SESSION_R37" "$R37_CWD" "$TOOL_R37_P" "User approved the plan" "r37-answer-plan")
+printf '%s\n%s\n%s\n%s\n%s\n' \
+    "$(user_prompt_line "$SESSION_R37" "$R37_CWD" "secret-r37-prompt" "user-r37-1")" \
+    "$R37_PLAN_LINE" \
+    "$R37_RESULT_LINE" \
+    "$R37_PLAN_LINE" \
+    "$(assistant_end_line "$SESSION_R37" "$R37_CWD" "r37-final")" >> "$session_r37_file"
+wait_for_event_count 1
+sleep 0.6
+assert_not_contains "claude|plan_approval_requested|$SESSION_R37|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R37|$TOOL_R37_P|"
+assert_contains "claude|turn_complete|$SESSION_R37|r37-final|"
+assert_event_count 1 "one turn_complete and no stale plan approval for the approved plan"
+assert_not_contains "$R37_P_BODY"
+assert_not_contains 'secret-r37-prompt'
+assert_not_contains '/tmp/private-parent'
+assert_message_not_contains "$SESSION_R37"
+assert_message_not_contains "$TOOL_R37_P"
+assert_message_not_contains '/tmp/private-parent'
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run38: A single polling batch contains user -> ExitPlanMode(A) ->
+# assistant.end_turn with no matching tool_result in between. The turn ends
+# normally, so only turn_complete is expected; the unanswered plan approval
+# must not be flushed as a stale plan_approval_requested, and the plan body,
+# prompt, tool id and session id must not leak into notifications.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run38-projects"
+session_r38_file="$PROJECTS_DIR/project-r38/$SESSION_R38.jsonl"
+mkdir -p "$(dirname "$session_r38_file")"
+: > "$session_r38_file"
+
+TOOL_R38_PLAN="toolu_r38_plan"
+R38_PLAN_BODY="secret-r38-plan-body"
+R38_PROMPT="secret-r38-prompt"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+R38_USER_LINE=$(user_prompt_line "$SESSION_R38" "/tmp/private-parent/project-r38" "$R38_PROMPT" "user-r38-1")
+R38_PLAN_LINE=$(assistant_tool_line "$SESSION_R38" "/tmp/private-parent/project-r38" "ExitPlanMode" "$TOOL_R38_PLAN" "{\"plan\":\"$R38_PLAN_BODY\"}" "assistant-r38-plan")
+R38_END_LINE=$(assistant_end_line "$SESSION_R38" "/tmp/private-parent/project-r38" "r38-final")
+# One printf keeps all three records in the same watcher poll batch, so the
+# turn_complete is emitted before the end-of-batch pending-wait flush.
+printf '%s\n%s\n%s\n' "$R38_USER_LINE" "$R38_PLAN_LINE" "$R38_END_LINE" >> "$session_r38_file"
+wait_for_event_count 1
+sleep 0.5
+
+assert_contains "claude|turn_complete|$SESSION_R38|r38-final|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R38|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R38|$TOOL_R38_PLAN|"
+assert_not_contains "claude|question_requested|$SESSION_R38|"
+assert_not_contains "$R38_PLAN_BODY"
+assert_not_contains "$R38_PROMPT"
+assert_message_not_contains "$R38_PLAN_BODY"
+assert_message_not_contains "$SESSION_R38"
+assert_message_not_contains "$TOOL_R38_PLAN"
+assert_not_contains '/tmp/private-parent'
+assert_message_not_contains '/tmp/private-parent'
+assert_event_count 1 "only turn_complete for an end_turn that abandons an unanswered ExitPlanMode"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run39: A normal typed user prompt that merely quotes the interrupt marker
+# text in its body (e.g. "Explain [Request interrupted by user] please.") is
+# not an interrupt. A following AskUserQuestion(A) must still notify normally,
+# and no turn_complete is emitted because the turn has not ended. A genuine
+# standalone interrupt record later in the same session still suppresses a
+# late question without producing extra events.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run39-projects"
+session_r39_file="$PROJECTS_DIR/project-r39/$SESSION_R39.jsonl"
+mkdir -p "$(dirname "$session_r39_file")"
+: > "$session_r39_file"
+
+TOOL_R39_Q="toolu_r39_question"
+TOOL_R39_LATE_Q="toolu_r39_late_question"
+R39_Q_BODY="secret-r39-question-body"
+R39_LATE_Q_BODY="secret-r39-late-question-body"
+R39_PROMPT="Explain [Request interrupted by user] please."
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+
+append_json_line "$session_r39_file" "$(user_prompt_line "$SESSION_R39" "/tmp/private-parent/project-r39" "$R39_PROMPT" "user-r39-1")"
+sleep 0.4
+assert_event_count 0 "no event for a typed prompt quoting the interrupt marker"
+
+append_json_line "$session_r39_file" "$(assistant_tool_line "$SESSION_R39" "/tmp/private-parent/project-r39" "AskUserQuestion" "$TOOL_R39_Q" "{\"questions\":[{\"question\":\"$R39_Q_BODY\"}]}" "assistant-r39-question")"
+sleep 0.6
+
+assert_contains "claude|question_requested|$SESSION_R39|$TOOL_R39_Q|"
+assert_contains 'Claude Code 向你提出了问题，请返回会话回答。 项目：project-r39。'
+assert_not_contains "claude|turn_complete|$SESSION_R39|"
+assert_not_contains "claude|plan_approval_requested|$SESSION_R39|"
+assert_not_contains "$R39_Q_BODY"
+assert_not_contains "$R39_PROMPT"
+assert_not_contains '/tmp/private-parent'
+assert_message_not_contains "$R39_Q_BODY"
+assert_message_not_contains "$R39_PROMPT"
+assert_message_not_contains "$SESSION_R39"
+assert_message_not_contains "$TOOL_R39_Q"
+assert_message_not_contains '/tmp/private-parent'
+assert_event_count 1 "question_requested after a typed prompt that quotes the interrupt marker"
+
+# Genuine standalone interrupt record still works: the late question and
+# end_turn after it are ignored and add no event.
+append_json_line "$session_r39_file" "$(interrupt_line "$SESSION_R39" "/tmp/private-parent/project-r39" "r39-interrupt")"
+sleep 0.4
+append_json_line "$session_r39_file" "$(assistant_tool_line "$SESSION_R39" "/tmp/private-parent/project-r39" "AskUserQuestion" "$TOOL_R39_LATE_Q" "{\"questions\":[{\"question\":\"$R39_LATE_Q_BODY\"}]}" "assistant-r39-late-question")"
+append_json_line "$session_r39_file" "$(assistant_end_line "$SESSION_R39" "/tmp/private-parent/project-r39" "r39-late-end")"
+sleep 0.5
+
+assert_event_count 1 "a genuine standalone interrupt still suppresses a late question"
+assert_not_contains "claude|question_requested|$SESSION_R39|$TOOL_R39_LATE_Q|"
+assert_not_contains "claude|turn_complete|$SESSION_R39|"
+assert_not_contains "$R39_LATE_Q_BODY"
+assert_message_not_contains "$TOOL_R39_LATE_Q"
+assert_message_not_contains "$R39_LATE_Q_BODY"
+stop_watcher
+
+# ---------------------------------------------------------------------------
+# run40: Publish a whole batch at once. Only the first turn's duration and
+# the last turn's question should notify, even though several turns overlap
+# the same pending-wait flush.
+# ---------------------------------------------------------------------------
+PROJECTS_DIR="$TMP_DIR/run40-projects"
+R40_CWD="/tmp/private-parent/project-r40"
+mkdir -p "$PROJECTS_DIR/project-r40"
+R40_PLAN=$(assistant_tool_line "$SESSION_R40" "$R40_CWD" ExitPlanMode plan-r40 '{}' plan)
+{
+    # A replayed approval must not block a duration-only completion.
+    printf '%s\n' \
+        "$(user_prompt_line "$SESSION_R40" "$R40_CWD" "first" user-1)" \
+        "$R40_PLAN" \
+        "$(tool_result_line "$SESSION_R40" "$R40_CWD" plan-r40 approved)" \
+        "$R40_PLAN" \
+        "$(system_turn_duration_line "$SESSION_R40" "$R40_CWD" resolved)"
+
+    # Cancelling a tool produces this variant of the standalone marker.
+    printf '%s\n' \
+        "$(user_prompt_line "$SESSION_R40" "$R40_CWD" "second" user-2)" \
+        "$(untyped_user_line "$SESSION_R40" "$R40_CWD" '[Request interrupted by user for tool use]' interrupt)" \
+        "$(assistant_end_line "$SESSION_R40" "$R40_CWD" interrupted)"
+
+    # A new prompt supersedes the pending question from the previous turn.
+    printf '%s\n' \
+        "$(user_prompt_line "$SESSION_R40" "$R40_CWD" "third" user-3)" \
+        "$(assistant_tool_line "$SESSION_R40" "$R40_CWD" AskUserQuestion old-r40 '{}' old)" \
+        "$(queued_user_line "$SESSION_R40" "$R40_CWD" "fourth" user-4)" \
+        "$(assistant_tool_line "$SESSION_R40" "$R40_CWD" AskUserQuestion new-r40 '{}' new)"
+} > "$TMP_DIR/run40.batch"
+
+: > "$EVENT_LOG"
+start_watcher
+wait_for_runtime_log_contains "claude_watcher ready pid="
+mv "$TMP_DIR/run40.batch" "$PROJECTS_DIR/project-r40/$SESSION_R40.jsonl"
+wait_for_event_count 2
+assert_contains "claude|turn_complete|$SESSION_R40|resolved|"
+assert_contains "claude|question_requested|$SESSION_R40|new-r40|"
+assert_event_count 2 "only the resolved turn and current question notify"
 stop_watcher
 
 echo "claude watcher replay test passed."
