@@ -5,7 +5,15 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
-bash -n \
+syntax_check() {
+    local file
+
+    for file in "$@"; do
+        bash -n "$file"
+    done
+}
+
+syntax_check \
     "$REPO_ROOT/bin/ai-assistant-notify" \
     "$REPO_ROOT/scripts/"*.sh \
     "$REPO_ROOT/scripts/watchers/codex_watcher.sh" \

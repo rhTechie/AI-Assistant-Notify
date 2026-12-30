@@ -188,12 +188,36 @@ assert_process_dead "$lock_holder_pid"
 assert_equal 600 "$(stat -c '%a' "$lock_file")"
 (exec 8>"$lock_file"; flock -n 8) || fail "Lock remained held after the watcher stopped."
 
+cli_root="$TMP_DIR/cli-repo"
 cli_home="$TMP_DIR/cli-home"
 cli_runtime_root="$TMP_DIR/cli-runtime"
 cli_state_dir="$cli_runtime_root/ai-assistant-notify"
 mkdir -p "$cli_home/.codex/sessions" "$cli_runtime_root"
+mkdir -p "$cli_root"
+cp -R "$REPO_ROOT/bin" "$REPO_ROOT/scripts" "$cli_root/"
+printf '%s\n' \
+    'CODEX_FEISHU_WEBHOOK="https://example.invalid/codex"' \
+    'CLAUDE_FEISHU_WEBHOOK="https://example.invalid/claude"' > "$cli_root/.env"
+cat > "$cli_root/scripts/watchers/codex_watcher.sh" <<'EOF'
+#!/usr/bin/env bash
 
-start_output=$(HOME="$cli_home" TMPDIR="$cli_runtime_root" "$REPO_ROOT/bin/ai-assistant-notify" start codex)
+codex_watcher_init() {
+    CODEX_WATCH_SOURCE="test"
+}
+
+codex_watcher_run() {
+    local notify_callback="$1"
+    local runtime_log="$2"
+
+    append_log "$runtime_log" "codex_watcher ready pid=$$ source=test"
+    while :; do
+        sleep 1
+    done
+}
+EOF
+chmod +x "$cli_root/scripts/watchers/codex_watcher.sh"
+
+start_output=$(HOME="$cli_home" TMPDIR="$cli_runtime_root" "$cli_root/bin/ai-assistant-notify" start codex)
 case "$start_output" in
     *"codex watcher started"*) ;;
     *) fail "Isolated watcher did not start: $start_output" ;;
@@ -201,10 +225,10 @@ esac
 
 started_pid=$(read_pid_file "$cli_state_dir/codex_watcher.pid")
 register_pid "$started_pid"
-started_marker="ai-assistant-notify:codex:$REPO_ROOT:$cli_state_dir"
+started_marker="ai-assistant-notify:codex:$cli_root:$cli_state_dir"
 wait_for_match "$started_pid" "$started_marker" || fail "Started watcher did not expose the exact marker."
 grep -Fq "codex_watcher ready pid=$started_pid " "$cli_state_dir/watch-runtime.log" || fail "Started watcher did not become ready."
-status_output=$(HOME="$cli_home" TMPDIR="$cli_runtime_root" "$REPO_ROOT/bin/ai-assistant-notify" status codex)
+status_output=$(HOME="$cli_home" TMPDIR="$cli_runtime_root" "$cli_root/bin/ai-assistant-notify" status codex)
 case "$status_output" in
     *"codex watcher is running (pid $started_pid)."*) ;;
     *) fail "Status did not report the ready watcher: $status_output" ;;
@@ -213,16 +237,52 @@ assert_equal 700 "$(stat -c '%a' "$cli_state_dir")"
 assert_equal 600 "$(stat -c '%a' "$cli_state_dir/codex_watcher.pid")"
 assert_equal 600 "$(stat -c '%a' "$cli_state_dir/codex_watcher.lock")"
 
-second_start_output=$(HOME="$cli_home" TMPDIR="$cli_runtime_root" "$REPO_ROOT/bin/ai-assistant-notify" start codex)
+second_start_output=$(HOME="$cli_home" TMPDIR="$cli_runtime_root" "$cli_root/bin/ai-assistant-notify" start codex)
 case "$second_start_output" in
     *"already running (pid $started_pid)"*) ;;
     *) fail "Second start did not preserve the single watcher: $second_start_output" ;;
 esac
 
-HOME="$cli_home" TMPDIR="$cli_runtime_root" "$REPO_ROOT/bin/ai-assistant-notify" stop codex >/dev/null
+HOME="$cli_home" TMPDIR="$cli_runtime_root" "$cli_root/bin/ai-assistant-notify" stop codex >/dev/null
 wait "$started_pid" 2>/dev/null || true
 assert_process_dead "$started_pid"
 [ ! -e "$cli_state_dir/codex_watcher.pid" ] || fail "Stopped watcher left its PID file behind."
 [ -f "$cli_state_dir/codex_watcher.lock" ] || fail "Stopped watcher removed its persistent lock path."
+
+# Foreground run owns only the watcher it started and cleans it up when
+# interrupted. The CLI runs from the temporary copy, so this test never reads
+# the repository's real .env.
+run_output="$TMP_DIR/run-output.log"
+run_runtime_root="$TMP_DIR/cli-run-runtime"
+run_state_dir="$run_runtime_root/ai-assistant-notify"
+mkdir -p "$run_runtime_root"
+HOME="$cli_home" TMPDIR="$run_runtime_root" "$cli_root/bin/ai-assistant-notify" run codex >"$run_output" 2>&1 &
+run_pid=$!
+TEST_PIDS="$TEST_PIDS $run_pid"
+
+run_attempts=50
+while [ "$run_attempts" -gt 0 ]; do
+    if [ -f "$run_state_dir/codex_watcher.pid" ]; then
+        break
+    fi
+    sleep 0.1
+    run_attempts=$((run_attempts - 1))
+done
+if [ ! -f "$run_state_dir/codex_watcher.pid" ]; then
+    cat "$run_output" >&2 || true
+    fail "Foreground run did not start Codex."
+fi
+
+run_codex_pid=$(read_pid_file "$run_state_dir/codex_watcher.pid")
+run_codex_marker="ai-assistant-notify:codex:$cli_root:$run_state_dir"
+wait_for_match "$run_codex_pid" "$run_codex_marker" || fail "Foreground Codex watcher was not recognized."
+
+kill -TERM "$run_pid" 2>/dev/null || true
+run_status=0
+wait "$run_pid" 2>/dev/null || run_status=$?
+[ "$run_status" -eq 143 ] || fail "Interrupted foreground run returned $run_status."
+[ ! -e "$run_state_dir/codex_watcher.pid" ] || fail "Interrupted run left Codex PID file behind."
+[ -f "$run_state_dir/codex_watcher.lock" ] || fail "Interrupted run removed the persistent lock path."
+(exec 8>"$run_state_dir/codex_watcher.lock"; flock -n 8) || fail "Interrupted run left the watcher lock held."
 
 echo "process utility regression test passed."

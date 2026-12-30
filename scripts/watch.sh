@@ -380,22 +380,83 @@ run_command() {
     local watcher_type
     local watcher
     local start_failed=0
+    local pid_file
+    local marker
+    local legacy_command
+    local pid
 
     watcher_type=$(normalize_watcher_type "${1:-all}")
 
-    collect_watcher_targets "$watcher_type" || exit 1
+    collect_watcher_targets "$watcher_type" || return 1
+
+    RUN_STARTED_WATCHERS=()
+    RUN_CLEANUP_DONE=0
+    trap 'run_signal_handler INT' INT
+    trap 'run_signal_handler TERM' TERM
+    trap 'run_cleanup_started_watchers' EXIT
 
     for watcher in "${SELECTED_WATCHERS[@]}"; do
+        pid_file="$STATE_DIR/${watcher}_watcher.pid"
+        marker=$(watcher_process_marker "$watcher")
+        legacy_command=$(legacy_watcher_command "$watcher")
+        if ! is_watcher_running "$pid_file" "$marker" "$legacy_command"; then
+            # Record the ownership before the startup call. A signal can be
+            # delivered while start_watcher_process is waiting for readiness,
+            # before the normal success path gets a chance to record its PID.
+            RUN_STARTED_WATCHERS+=("$watcher:")
+        fi
+
         if ! start_watcher_process "$watcher"; then
             start_failed=1
         fi
+
+        # start_watcher_process deliberately keeps the startup lock until its
+        # child has been verified. The child inherited that descriptor, so the
+        # foreground coordinator must release its copy before starting another
+        # watcher or waiting for shutdown.
+        exec 9>&-
     done
 
     if [ "$start_failed" -ne 0 ]; then
-        exit 1
+        run_cleanup_started_watchers
+        return 1
     fi
 
     wait
+}
+
+run_cleanup_started_watchers() {
+    local entry
+    local watcher
+    local pid
+    local marker
+    local legacy_command
+
+    [ "${RUN_CLEANUP_DONE:-0}" -eq 0 ] || return 0
+    RUN_CLEANUP_DONE=1
+
+    for entry in "${RUN_STARTED_WATCHERS[@]:-}"; do
+        [ -n "$entry" ] || continue
+        watcher=${entry%%:*}
+        pid=${entry#*:}
+        if [ -z "$pid" ]; then
+            pid=$(read_pid_file "$STATE_DIR/${watcher}_watcher.pid")
+        fi
+        marker=$(watcher_process_marker "$watcher")
+        legacy_command=$(legacy_watcher_command "$watcher")
+        terminate_pid "$pid" "$marker" "$legacy_command" || true
+        remove_pid_file_for_pid "$STATE_DIR/${watcher}_watcher.pid" "$pid"
+    done
+}
+
+run_signal_handler() {
+    local signal_name="$1"
+    local exit_code=143
+
+    [ "$signal_name" = "INT" ] && exit_code=130
+    run_cleanup_started_watchers
+    trap - INT TERM EXIT
+    exit "$exit_code"
 }
 
 start_command() {
