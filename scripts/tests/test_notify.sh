@@ -327,6 +327,13 @@ test_invalid_retry_config_fails_before_curl() {
     assert_file_contains 'FEISHU_NOTIFY_MAX_ATTEMPTS must be a positive integer' "$STDERR_FILE"
 }
 
+test_response_code_requires_valid_top_level_json() {
+    reset_config
+    assert_equals 0 "$(feishu_response_code '{"code":0,"data":{"code":5}}')" "top-level response code"
+    assert_equals 5 "$(feishu_response_code '{"StatusCode":5}')" "StatusCode response code"
+    assert_equals '' "$(feishu_response_code '{"code":0')" "malformed response code"
+}
+
 test_claude_uses_webhook_and_default_keyword() {
     reset_config
     set_mock_responses '0|200|{"code":0}|'
@@ -364,6 +371,7 @@ test_permanent_failures_do_not_retry
 test_ambiguous_timeout_does_not_retry
 test_retry_exhaustion_keeps_final_error
 test_invalid_retry_config_fails_before_curl
+test_response_code_requires_valid_top_level_json
 test_claude_uses_webhook_and_default_keyword
 test_claude_requires_its_own_webhook
 

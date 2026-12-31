@@ -8,12 +8,17 @@ WATCHER_SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$WATCHER_SCRIPT_DIR/../utils/log_utils.sh"
 # shellcheck disable=SC1091
+source "$WATCHER_SCRIPT_DIR/../utils/jsonl_file_utils.sh"
+# shellcheck disable=SC1091
+source "$WATCHER_SCRIPT_DIR/../utils/watcher_status.sh"
+# shellcheck disable=SC1091
 source "$WATCHER_SCRIPT_DIR/../utils/process_utils.sh"
 
 CLAUDE_PROJECTS_DIR="${CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
 CLAUDE_WATCH_INTERVAL="${CLAUDE_WATCH_INTERVAL:-1}"
 CLAUDE_WATCHER_VERIFIED_MAX_VERSION="${CLAUDE_WATCHER_VERIFIED_MAX_VERSION:-2.1.314}"
 CLAUDE_WATCH_SOURCE=""
+CLAUDE_RESTORE_TAIL_LINES="${CLAUDE_RESTORE_TAIL_LINES:-200}"
 
 claude_project_name_from_cwd() {
     local cwd="$1"
@@ -90,9 +95,10 @@ claude_emit_turn_complete() {
     "$notify_callback" "claude" "turn_complete" "$message" "$session_id" "$uuid"
 }
 
-claude_main_session_files() {
-    find "$CLAUDE_PROJECTS_DIR" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' 2>/dev/null |
-        sort
+claude_main_session_stats() {
+    find "$CLAUDE_PROJECTS_DIR" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' \
+        ! -path '*/subagents/*' -print0 2>/dev/null |
+        sort -z | xargs -0 -r stat --printf '%n\0%s:%d:%i:%y:%z\0' -- 2>/dev/null
 }
 
 claude_recent_main_session_files() {
@@ -253,10 +259,10 @@ watch_projects_jsonl() {
     local notify_callback="$1"
     local runtime_log="$2"
 
-    declare -A claude_offset_by_file=()
-    declare -A claude_size_by_file=()
+    declare -A claude_byte_offset_by_file=()
+    declare -A claude_startup_size_by_file=()
     declare -A claude_signature_by_file=()
-    declare -A claude_head_by_file=()
+    declare -A claude_fingerprint_by_file=()
     declare -A claude_session_by_file=()
     declare -A claude_cwd_by_session=()
     declare -A claude_active_turn=()
@@ -452,8 +458,8 @@ watch_projects_jsonl() {
 
     claude_clear_session_state_for_session() {
         local session_id="$1"
-        local key lookup_key lookup_value
-        local -a pending_keys=() lookup_keys=()
+        local key lookup_key lookup_value item
+        local -a pending_keys=() lookup_keys=() kept_wait_order=()
 
         if [ "${#claude_pending_agents[@]}" -gt 0 ]; then
             pending_keys=("${!claude_pending_agents[@]}")
@@ -478,23 +484,34 @@ watch_projects_jsonl() {
         claude_clear_agent_candidates_for_session "$session_id"
         claude_clear_send_candidates_for_session "$session_id"
         claude_clear_open_waits "$session_id"
+        for key in "${!claude_seen_waits[@]}"; do
+            case "$key" in
+                "${session_id}|"*) unset "claude_seen_waits[$key]" ;;
+            esac
+        done
+        for item in "${claude_pending_wait_order[@]}"; do
+            case "$item" in
+                *"|${session_id}|"*) ;;
+                *) kept_wait_order+=("$item") ;;
+            esac
+        done
+        claude_pending_wait_order=("${kept_wait_order[@]}")
+        unset "claude_active_turn[$session_id]"
+        unset "claude_notified_turn[$session_id]"
+        unset "claude_last_tool[$session_id]"
+        unset "claude_generation[$session_id]"
+        unset "claude_cwd_by_session[$session_id]"
         unset "claude_interrupted[$session_id]"
     }
 
-    claude_seed_file_state() {
-        local file_path="$1"
-        local initial_offset="$2"
-        local initial_signature="${3:-}"
-
-        if [ -z "$initial_signature" ]; then
-            initial_signature=$(stat -c '%s:%y' "$file_path" 2>/dev/null || true)
+    claude_clear_file_state() {
+        local file="$1"
+        local session_id="${claude_session_by_file[$file]:-}"
+        if [ -n "$session_id" ]; then
+            claude_clear_session_state_for_session "$session_id"
         fi
-
-        claude_offset_by_file["$file_path"]="$initial_offset"
-        claude_signature_by_file["$file_path"]="$initial_signature"
-        claude_size_by_file["$file_path"]="$(wc -c < "$file_path" 2>/dev/null || echo "0")"
-        claude_head_by_file["$file_path"]="$(sed -n '1p' "$file_path" 2>/dev/null || true)"
-        claude_session_by_file["$file_path"]="$(basename "$file_path" .jsonl)"
+        unset "claude_byte_offset_by_file[$file]" "claude_startup_size_by_file[$file]"
+        unset "claude_signature_by_file[$file]" "claude_fingerprint_by_file[$file]" "claude_session_by_file[$file]"
     }
 
     claude_process_line() {
@@ -655,6 +672,7 @@ watch_projects_jsonl() {
         if [ -z "$session_id" ]; then
             session_id="${claude_session_by_file[$file_path]:-$(basename "$file_path" .jsonl)}"
         fi
+        claude_session_by_file["$file_path"]="$session_id"
         if [ -n "$cwd" ]; then
             claude_cwd_by_session["$session_id"]="$cwd"
         else
@@ -693,8 +711,8 @@ watch_projects_jsonl() {
                         if [ -z "${claude_agent_candidates[$candidate_key]+set}" ]; then
                             continue
                         fi
+                        launch_generation="${claude_agent_candidates[$candidate_key]:-${claude_generation[$session_id]:-0}}"
                         unset "claude_agent_candidates[$candidate_key]"
-                        launch_generation="${claude_generation[$session_id]:-0}"
                         claude_pending_agents["$candidate_key"]="$launch_generation"
                         if [ -n "$launch_agent_id" ]; then
                             claude_agent_lookup["$launch_agent_id"]="$candidate_key"
@@ -717,6 +735,7 @@ watch_projects_jsonl() {
                         if [ -z "${claude_send_candidates[$candidate_key]+set}" ]; then
                             continue
                         fi
+                        send_generation="${claude_send_candidates[$candidate_key]:-${claude_generation[$session_id]:-0}}"
                         unset "claude_send_candidates[$candidate_key]"
                         send_lookup="${claude_agent_lookup[$send_agent_id]:-}"
                         case "$send_lookup" in
@@ -724,7 +743,6 @@ watch_projects_jsonl() {
                             *) continue ;;
                         esac
                         [ -n "$send_lookup" ] || continue
-                        send_generation="${claude_generation[$session_id]:-0}"
                         # 不覆盖 lookup：通知按新 tool-use-id 找不到挂起项时，
                         # 仍会回退到 agentId，从而释放这里重新挂起的原始键。
                         claude_pending_agents["$send_lookup"]="$send_generation"
@@ -773,7 +791,7 @@ watch_projects_jsonl() {
                     IFS=',' read -r -a agent_tool_id_list <<< "$agent_tool_ids"
                     for agent_tool_id in "${agent_tool_id_list[@]}"; do
                         [ -n "$agent_tool_id" ] || continue
-                        claude_agent_candidates["${session_id}|${agent_tool_id}"]=1
+                        claude_agent_candidates["${session_id}|${agent_tool_id}"]="${claude_generation[$session_id]:-0}"
                     done
                 fi
 
@@ -782,7 +800,7 @@ watch_projects_jsonl() {
                     IFS=',' read -r -a send_tool_id_list <<< "$send_tool_ids"
                     for send_tool_id in "${send_tool_id_list[@]}"; do
                         [ -n "$send_tool_id" ] || continue
-                        claude_send_candidates["${session_id}|${send_tool_id}"]=1
+                        claude_send_candidates["${session_id}|${send_tool_id}"]="${claude_generation[$session_id]:-0}"
                     done
                 fi
 
@@ -818,7 +836,9 @@ watch_projects_jsonl() {
                         "$session_id" \
                         "${claude_generation[$session_id]:-0}")
                     if [ "$pending_count" -gt 0 ]; then
-                        append_log "$runtime_log" "claude_watcher defer turn_complete file=$file_path pending_agents=$pending_count"
+                        if [ "${restoring_history:-0}" = 0 ]; then
+                            append_log "$runtime_log" "claude_watcher defer turn_complete file=$file_path pending_agents=$pending_count"
+                        fi
                         return 0
                     fi
                     # 只有最终回答才结束等待；子 agent 尚未结束时保留等待项。
@@ -845,7 +865,9 @@ watch_projects_jsonl() {
                         "$session_id" \
                         "${claude_generation[$session_id]:-0}")
                     if [ "$pending_count" -gt 0 ]; then
-                        append_log "$runtime_log" "claude_watcher defer turn_complete file=$file_path pending_agents=$pending_count"
+                        if [ "${restoring_history:-0}" = 0 ]; then
+                            append_log "$runtime_log" "claude_watcher defer turn_complete file=$file_path pending_agents=$pending_count"
+                        fi
                     else
                         claude_emit_turn_complete \
                             "$notify_callback" \
@@ -868,100 +890,130 @@ watch_projects_jsonl() {
         return 0
     }
 
-    local file line_count file_size current_head file_signature discovered known_file known_session
-    while IFS= read -r file; do
-        [ -n "$file" ] || continue
-        case "$file" in
-            */subagents/*) continue ;;
-        esac
-        file_signature=$(stat -c '%s:%y' "$file" 2>/dev/null || true)
-        [ -n "$file_signature" ] || continue
-        line_count=$(wc -l < "$file" 2>/dev/null || echo "0")
-        claude_seed_file_state "$file" "$line_count" "$file_signature"
-    done < <(claude_main_session_files)
+    claude_silent_notify() { :; }
+
+    claude_restore_history() {
+        local file="$1" end="$2" line
+        local notify_callback=claude_silent_notify
+        local restoring_history=1
+        # The batch containing this restore may already have live waits from
+        # other sessions. Keep the historical pending notifications local.
+        local -a claude_pending_wait_order=()
+        while IFS= read -r line; do
+            claude_process_line "$file" "$line"
+        done < <(jsonl_read_range "$file" 0 "$end" | tail -n "$CLAUDE_RESTORE_TAIL_LINES")
+    }
+
+    publish_claude_status() {
+        [ -n "${WATCHER_STATUS_ID:-}" ] || return 0
+        local sessions="${#claude_signature_by_file[@]}" waits="${#claude_open_wait_cwd[@]}"
+        local turns=0 agents=0 session key
+
+        if (( sessions > 0 && ${#claude_session_by_file[@]} == 0 )); then
+            watcher_status_set_counts claude "$sessions" - - -
+            return 0
+        fi
+        for session in "${!claude_active_turn[@]}"; do
+            if [ "${claude_active_turn[$session]}" = 1 ]; then
+                turns=$((turns + 1))
+            fi
+        done
+        for key in "${!claude_pending_agents[@]}"; do
+            session="${key%%|*}"
+            if [ "${claude_active_turn[$session]:-0}" = 1 ] &&
+                [ "${claude_pending_agents[$key]}" = "${claude_generation[$session]:-0}" ]; then
+                agents=$((agents + 1))
+            fi
+        done
+        watcher_status_set_counts claude "$sessions" "$turns" "$agents" "$waits"
+    }
+
+    local -a startup_stats=() files=()
+    local file file_signature previous_signature file_size previous_size device inode timestamps identity previous_identity
+    local i offset complete_end prefix_fingerprint fingerprint startup_size line
+    local -A file_signatures=()
+
+    # Take the startup snapshot before processing individual sessions. Restore
+    # each transcript's state only when that transcript starts changing.
+    mapfile -d '' -t startup_stats < <(claude_main_session_stats)
+    append_log "$runtime_log" "claude_watcher snapshot captured pid=$$ source=projects_jsonl"
+    for ((i=0; i+1<${#startup_stats[@]}; i+=2)); do
+        file="${startup_stats[i]}"
+        file_signature="${startup_stats[i+1]}"
+        file_size="${file_signature%%:*}"
+        fingerprint=$(jsonl_prefix_fingerprint "$file" "$file_size" 2>/dev/null) || continue
+        claude_signature_by_file["$file"]="$file_signature"
+        claude_fingerprint_by_file["$file"]="$fingerprint"
+        claude_startup_size_by_file["$file"]="$file_size"
+    done
+    publish_claude_status
     append_log "$runtime_log" "claude_watcher ready pid=$$ source=projects_jsonl"
 
     while true; do
-        local files=()
-        mapfile -t files < <(claude_main_session_files)
+        file_signatures=()
+        files=()
+        while IFS= read -r -d '' file && IFS= read -r -d '' file_signature; do
+            file_signatures["$file"]="$file_signature"
+            files+=("$file")
+        done < <(claude_main_session_stats)
 
-        local -A file_signatures=()
-        if [ "${#files[@]}" -gt 0 ]; then
-            # NUL delimiters preserve paths; xargs splits batches at the argument limit.
-            while IFS= read -r -d '' file && IFS= read -r -d '' file_signature; do
-                file_signatures["$file"]="$file_signature"
-            done < <(printf '%s\0' "${files[@]}" |
-                xargs -0 -r stat --printf '%n\0%s:%y\0' -- 2>/dev/null || true)
-        fi
-
-        for known_file in "${!claude_offset_by_file[@]}"; do
-            if [ ! -f "$known_file" ]; then
-                append_log "$runtime_log" "claude_watcher remove missing file=$known_file"
-                known_session="${claude_session_by_file[$known_file]:-}"
-                if [ -n "$known_session" ]; then
-                    claude_clear_session_state_for_session "$known_session"
-                fi
-                unset "claude_offset_by_file[$known_file]"
-                unset "claude_size_by_file[$known_file]"
-                unset "claude_signature_by_file[$known_file]"
-                unset "claude_head_by_file[$known_file]"
-                unset "claude_session_by_file[$known_file]"
+        for file in "${!claude_signature_by_file[@]}"; do
+            if [ ! -f "$file" ]; then
+                append_log "$runtime_log" "claude_watcher remove missing file=$file"
+                claude_clear_file_state "$file"
             fi
         done
 
         for file in "${files[@]}"; do
-            [ -n "$file" ] || continue
-            case "$file" in
-                */subagents/*) continue ;;
-            esac
-            discovered=0
+            file_signature="${file_signatures[$file]}"
+            previous_signature="${claude_signature_by_file[$file]:-}"
+            [ "$file_signature" != "$previous_signature" ] || continue
+            IFS=: read -r file_size device inode timestamps <<< "$file_signature"
+            identity="$device:$inode"
 
-            if [ -z "${claude_offset_by_file[$file]+set}" ]; then
+            if [ -z "$previous_signature" ]; then
                 append_log "$runtime_log" "claude_watcher discovered file=$file"
-                claude_seed_file_state "$file" 0
-                discovered=1
+            else
+                IFS=: read -r previous_size device inode timestamps <<< "$previous_signature"
+                previous_identity="$device:$inode"
+                prefix_fingerprint=""
+                if [ "$identity" = "$previous_identity" ] && (( file_size >= previous_size )); then
+                    prefix_fingerprint=$(jsonl_prefix_fingerprint "$file" "$previous_size" 2>/dev/null) || continue
+                fi
+                if [ "$prefix_fingerprint" != "${claude_fingerprint_by_file[$file]}" ]; then
+                    append_log "$runtime_log" "claude_watcher reset file=$file previous_size=$previous_size file_size=$file_size"
+                    claude_clear_file_state "$file"
+                elif (( file_size == previous_size )); then
+                    claude_signature_by_file["$file"]="$file_signature"
+                    continue
+                fi
             fi
 
-            file_signature="${file_signatures[$file]:-}"
-            [ -n "$file_signature" ] || continue
-            if [ "$discovered" -eq 0 ] && [ "$file_signature" = "${claude_signature_by_file[$file]:-}" ]; then
-                continue
+            fingerprint=$(jsonl_prefix_fingerprint "$file" "$file_size" 2>/dev/null) || continue
+            offset="${claude_byte_offset_by_file[$file]:-0}"
+            if [ -n "${claude_startup_size_by_file[$file]+set}" ]; then
+                startup_size="${claude_startup_size_by_file[$file]}"
+                offset=$(jsonl_complete_end "$file" 0 "$startup_size" 2>/dev/null) || continue
+                if (( offset > 0 )); then
+                    claude_restore_history "$file" "$offset"
+                fi
+                claude_byte_offset_by_file["$file"]="$offset"
+                unset "claude_startup_size_by_file[$file]"
             fi
 
-            line_count=$(wc -l < "$file" 2>/dev/null || echo "0")
-            file_size=${file_signature%%:*}
-            current_head=$(sed -n '1p' "$file" 2>/dev/null || true)
-            if [ "$line_count" -lt "${claude_offset_by_file[$file]:-0}" ] || {
-                [ -n "${claude_size_by_file[$file]:-}" ] && \
-                    [ "$file_size" -lt "${claude_size_by_file[$file]:-}" ]
-            } || {
-                [ -n "${claude_head_by_file[$file]:-}" ] && \
-                    [ "$current_head" != "${claude_head_by_file[$file]:-}" ]
-            }; then
-                append_log "$runtime_log" "claude_watcher reset file=$file previous_offset=${claude_offset_by_file[$file]:-0} line_count=$line_count previous_size=${claude_size_by_file[$file]:-unknown} file_size=$file_size"
-                claude_clear_session_state_for_session "${claude_session_by_file[$file]:-$(basename "$file" .jsonl)}"
-                claude_seed_file_state "$file" 0
+            complete_end=$(jsonl_complete_end "$file" "$offset" "$file_size" 2>/dev/null) || continue
+            if (( complete_end > offset )); then
+                while IFS= read -r line; do
+                    claude_process_line "$file" "$line"
+                done < <(jsonl_read_range "$file" "$offset" "$complete_end")
             fi
-
+            claude_byte_offset_by_file["$file"]="$complete_end"
             claude_signature_by_file["$file"]="$file_signature"
-
-            if [ "$line_count" -le "${claude_offset_by_file[$file]:-0}" ]; then
-                claude_size_by_file["$file"]="$file_size"
-                continue
-            fi
-
-            while IFS= read -r line; do
-                claude_process_line "$file" "$line"
-            done < <(sed -n "$((claude_offset_by_file[$file] + 1)),${line_count}p" "$file")
-
-            claude_offset_by_file["$file"]="$line_count"
-            claude_size_by_file["$file"]="$file_size"
-            claude_head_by_file["$file"]="$current_head"
+            claude_fingerprint_by_file["$file"]="$fingerprint"
         done
 
-        # 所有文件的新增行都处理完后，再发出仍未收到 tool_result 的等待通知。
         claude_flush_pending_waits "$notify_callback"
-
+        publish_claude_status
         sleep "$CLAUDE_WATCH_INTERVAL"
     done
 }

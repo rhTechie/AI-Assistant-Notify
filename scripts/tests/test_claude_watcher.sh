@@ -143,6 +143,8 @@ start_watcher() {
         # shellcheck disable=SC1091
         source "$REPO_ROOT/scripts/watchers/claude_watcher.sh"
 
+        if (( $# > 0 )); then "$@"; fi
+
         notify_callback() {
             local watcher_type="$1"
             local event_type="$2"
@@ -2635,6 +2637,47 @@ wait_for_event_count 2
 assert_contains "claude|turn_complete|$SESSION_R40|resolved|"
 assert_contains "claude|question_requested|$SESSION_R40|new-r40|"
 assert_event_count 2 "only the resolved turn and current question notify"
+stop_watcher
+
+# Pause initialization after the startup snapshot, then complete an existing
+# turn and create a new session with a question before ready.
+PROJECTS_DIR="$TMP_DIR/startup-projects"
+startup_session="$PROJECTS_DIR/project-z/$SESSION_A.jsonl"
+new_session="$PROJECTS_DIR/project-a/$SESSION_B.jsonl"
+: > "$EVENT_LOG"
+append_json_line "$startup_session" "$(user_prompt_line "$SESSION_A" /tmp/project-z "old turn" old-user)"
+append_json_line "$startup_session" "$(assistant_end_line "$SESSION_A" /tmp/project-z old-end)"
+append_json_line "$startup_session" "$(user_prompt_line "$SESSION_A" /tmp/project-z "active turn" active-user)"
+install_startup_probe() {
+    dd() {
+        if [ "$1" = "if=$startup_session" ] && [ ! -e "$TMP_DIR/claude-snapshot-captured" ]; then
+            : > "$TMP_DIR/claude-snapshot-captured"
+            local attempts=200
+            until [ -e "$TMP_DIR/resume-claude-watcher" ]; do
+                ((attempts > 0)) || return 1
+                attempts=$((attempts - 1))
+                sleep 0.05
+            done
+        fi
+        command dd "$@"
+    }
+}
+start_watcher install_startup_probe
+for ((i=0; i<200; i++)); do
+    [ ! -e "$TMP_DIR/claude-snapshot-captured" ] || break
+    sleep 0.05
+done
+[ -e "$TMP_DIR/claude-snapshot-captured" ]
+assert_runtime_log_not_contains "claude_watcher ready pid="
+append_json_line "$startup_session" "$(assistant_end_line "$SESSION_A" /tmp/project-z live-end)"
+append_json_line "$new_session" "$(user_prompt_line "$SESSION_B" /tmp/project-a "new session" new-user)"
+append_json_line "$new_session" "$(assistant_tool_line "$SESSION_B" /tmp/project-a AskUserQuestion live-question '{}' new-question)"
+: > "$TMP_DIR/resume-claude-watcher"
+wait_for_runtime_log_contains "claude_watcher ready pid="
+wait_for_event_count 2
+assert_contains "claude|turn_complete|$SESSION_A|live-end|"
+assert_contains "claude|question_requested|$SESSION_B|live-question|"
+assert_event_count 2 "only the two live events produced before ready"
 stop_watcher
 
 echo "claude watcher replay test passed."
