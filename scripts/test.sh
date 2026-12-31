@@ -22,6 +22,9 @@ syntax_check \
     "$REPO_ROOT/scripts/tests/"*.sh
 
 bash "$REPO_ROOT/scripts/tests/test_process_utils.sh"
+bash "$REPO_ROOT/scripts/tests/test_log_utils.sh"
+bash "$REPO_ROOT/scripts/tests/test_notification_queue.sh"
+bash "$REPO_ROOT/scripts/tests/test_watcher_status.sh"
 bash "$REPO_ROOT/scripts/tests/test_notify.sh"
 bash "$REPO_ROOT/scripts/tests/test_codex_watcher.sh"
 bash "$REPO_ROOT/scripts/tests/test_claude_watcher.sh"

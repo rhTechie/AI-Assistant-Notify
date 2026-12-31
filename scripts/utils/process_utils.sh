@@ -146,6 +146,9 @@ terminate_pid() {
         pid_is_alive "$pid" && return 1
         return 0
     fi
+    # Watchers started with setsid keep helper processes in their own process
+    # group. Stop that group too so inherited lock descriptors are released.
+    kill -TERM -- "-$pid" >/dev/null 2>&1 || true
 
     while [ "$attempts" -gt 0 ]; do
         if ! pid_is_alive "$pid"; then
@@ -156,6 +159,7 @@ terminate_pid() {
     done
 
     watcher_process_matches "$pid" "$marker" "$legacy_command" || return 1
+    kill -KILL -- "-$pid" >/dev/null 2>&1 || true
     kill -KILL -- "$pid" >/dev/null 2>&1 || ! pid_is_alive "$pid"
 }
 

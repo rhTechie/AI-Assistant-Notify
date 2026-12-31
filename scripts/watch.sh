@@ -5,16 +5,20 @@ set -euo pipefail
 usage() {
     cat <<'EOF'
 Usage:
-  ./bin/ai-assistant-notify run [codex|claude|all]
-  ./bin/ai-assistant-notify start [codex|claude|all]
-  ./bin/ai-assistant-notify stop [codex|claude|all]
-  ./bin/ai-assistant-notify status [codex|claude|all]
+  ./bin/ai-assistant-notify run [watcher_type]
+  ./bin/ai-assistant-notify start [watcher_type]
+  ./bin/ai-assistant-notify stop [watcher_type]
+  ./bin/ai-assistant-notify status [watcher_type]
+  ./bin/ai-assistant-notify restart [watcher_type]
+  ./bin/ai-assistant-notify doctor
   ./bin/ai-assistant-notify test-notify
 
 Arguments:
-  watcher_type    Optional. `codex`, `claude` or `all`. Default: all
+  watcher_type    Optional. Comma-separated names (codex,claude), or all.
+                  An explicit argument overrides the configured default.
 
 Environment:
+  AI_ASSISTANT_NOTIFY_WATCHER_TYPE  Default list for start/run/stop/status/restart. Empty or unset means all.
   CODEX_FEISHU_WEBHOOK            Feishu webhook URL for Codex notifications.
   CODEX_FEISHU_KEYWORD            Optional. Keyword for Codex. Default: Codex提醒
   CLAUDE_FEISHU_WEBHOOK           Feishu webhook URL for Claude notifications.
@@ -23,11 +27,13 @@ Environment:
   FEISHU_NOTIFY_MAX_TIME_SECONDS         Optional. Total request timeout. Default: 15
   FEISHU_NOTIFY_MAX_ATTEMPTS             Optional. Maximum attempts. Default: 3
   FEISHU_NOTIFY_RETRY_BACKOFF_SECONDS    Optional. Linear retry backoff. Default: 1
+  AI_ASSISTANT_NOTIFY_STATUS_DETAILS     Optional. Show watcher metrics in status. Default: false
 
 Note:
   - 配置文件固定为仓库根目录 .env
-  - `all` processes every configured watcher (codex and claude)
-  - only watchers with a configured webhook are started by `start`/`run`
+  - all expands to the registered watchers supported by this version
+  - start/run skip unconfigured watchers when the target is all
+  - stop/status/restart use the same configured default as start/run
 EOF
 }
 
@@ -36,6 +42,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/lib_env.sh"
 REPO_ROOT=$(repo_root_from_script_path "${BASH_SOURCE[0]}")
 ENV_FILE="$REPO_ROOT/.env"
+SUPPORTED_WATCHERS=(codex claude)
 
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib_notify.sh"
@@ -43,6 +50,10 @@ source "$SCRIPT_DIR/lib_notify.sh"
 source "$SCRIPT_DIR/utils/process_utils.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/utils/log_utils.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/utils/watcher_status.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/utils/notification_queue.sh"
 
 umask 077
 
@@ -57,6 +68,30 @@ secure_state_file "$STATE_DIR/codex_watcher.pid"
 secure_state_file "$STATE_DIR/codex_watcher.lock"
 secure_state_file "$STATE_DIR/claude_watcher.pid"
 secure_state_file "$STATE_DIR/claude_watcher.lock"
+
+notify_event_enabled() {
+    local watcher_type="$1"
+    local event_type="$2"
+    local variable=""
+    local value
+
+    case "$watcher_type:$event_type" in
+        codex:turn_complete) variable="CODEX_NOTIFY_COMPLETE" ;;
+        codex:question_requested) variable="CODEX_NOTIFY_QUESTION" ;;
+        codex:turn_interrupted) variable="CODEX_NOTIFY_INTERRUPTED" ;;
+        codex:turn_failed) variable="CODEX_NOTIFY_FAILED" ;;
+        claude:turn_complete) variable="CLAUDE_NOTIFY_COMPLETE" ;;
+        claude:question_requested) variable="CLAUDE_NOTIFY_QUESTION" ;;
+        claude:plan_approval_requested) variable="CLAUDE_NOTIFY_PLAN_APPROVAL" ;;
+        *) return 0 ;;
+    esac
+
+    value="${!variable:-true}"
+    case "${value,,}" in
+        0|false|no|off) return 1 ;;
+        *) return 0 ;;
+    esac
+}
 
 watcher_process_marker() {
     local watcher_type="$1"
@@ -124,7 +159,7 @@ is_watcher_configured() {
 get_configured_watchers() {
     local watcher
 
-    for watcher in codex claude; do
+    for watcher in "${SUPPORTED_WATCHERS[@]}"; do
         if is_watcher_configured "$watcher"; then
             printf '%s\n' "$watcher"
         fi
@@ -134,6 +169,7 @@ get_configured_watchers() {
 collect_watcher_targets() {
     local watcher_type="$1"
     local watcher
+    local -a requested_watchers=()
 
     SELECTED_WATCHERS=()
 
@@ -150,12 +186,15 @@ collect_watcher_targets() {
         return 0
     fi
 
-    if ! is_watcher_configured "$watcher_type"; then
-        echo "Error: $(watcher_webhook_variable "$watcher_type") is not configured in .env" >&2
-        return 1
-    fi
+    IFS=, read -r -a requested_watchers <<< "$watcher_type"
+    for watcher in "${requested_watchers[@]}"; do
+        if ! is_watcher_configured "$watcher"; then
+            echo "Error: $(watcher_webhook_variable "$watcher") is not configured in .env" >&2
+            return 1
+        fi
+    done
 
-    SELECTED_WATCHERS=("$watcher_type")
+    SELECTED_WATCHERS=("${requested_watchers[@]}")
 }
 
 notify_callback() {
@@ -166,10 +205,18 @@ notify_callback() {
     local id2="${5:-unknown}"
     local error_file
 
+    watcher_status_record_event "$watcher_type" "$event_type" || true
+    notify_event_enabled "$watcher_type" "$event_type" || return 0
+    if notification_queue_enqueue "$watcher_type" "$event_type" "$message" "$id1" "$id2"; then
+        return 0
+    fi
+
     error_file=$(mktemp "$STATE_DIR/notify-stderr.XXXXXX")
     if send_feishu_notification "$watcher_type" "$message" >/dev/null 2>"$error_file"; then
+        watcher_status_record_delivery "$watcher_type" success || true
         append_log "$RUNTIME_LOG" "notification sent watcher=${watcher_type} type=${event_type} id1=${id1} id2=${id2}"
     else
+        watcher_status_record_delivery "$watcher_type" failure || true
         append_log "$ERROR_LOG_FILE" "notify failed watcher=${watcher_type} type=${event_type} id1=${id1} id2=${id2} error=$(tr '\n' ' ' < "$error_file")"
     fi
     rm -f "$error_file"
@@ -208,33 +255,59 @@ start_watcher_process() {
     if is_watcher_running "$pid_file" "$marker" "$legacy_command"; then
         local pid
         pid=$(read_pid_file "$pid_file")
-        echo "${watcher_type} watcher is already running (pid ${pid:-unknown})."
+        if grep -Fq "${watcher_type}_watcher ready pid=$pid " "$RUNTIME_LOG"; then
+            echo "${watcher_type} watcher is already running (pid $pid)."
+        else
+            echo "${watcher_type} watcher is initializing (pid $pid)."
+        fi
         return 0
     fi
 
     exec 9>"$lock_file"
     if ! flock -n 9; then
-        echo "Error: ${watcher_type} watcher is already starting." >&2
-        return 1
+        local lock_attempts=300
+        while [ "$lock_attempts" -gt 0 ]; do
+            if flock -n 9; then
+                break
+            fi
+            sleep 0.1
+            lock_attempts=$((lock_attempts - 1))
+        done
+        if [ "$lock_attempts" -eq 0 ]; then
+            echo "Error: ${watcher_type} watcher is already starting." >&2
+            return 1
+        fi
     fi
 
     # 导出必要的环境变量和函数
     export STATE_DIR RUNTIME_LOG ERROR_LOG_FILE
     export CODEX_FEISHU_WEBHOOK CODEX_FEISHU_KEYWORD
-    export CODEX_LOG_FILE CODEX_SESSIONS_DIR
+    export CODEX_SESSIONS_DIR
     export CLAUDE_FEISHU_WEBHOOK CLAUDE_FEISHU_KEYWORD
     export CLAUDE_PROJECTS_DIR CLAUDE_WATCH_INTERVAL
-    export -f notify_callback send_feishu_notification json_escape append_log
+    export -f notify_callback notify_event_enabled send_feishu_notification json_escape append_log
+    export -f notification_queue_fifo notification_queue_pid_file notification_queue_cleanup
+    export -f notification_queue_start notification_queue_stop notification_queue_enqueue
 
     child_command="
             # 重新加载工具函数
             source \"$SCRIPT_DIR/utils/log_utils.sh\"
             source \"$SCRIPT_DIR/utils/process_utils.sh\"
             source \"$SCRIPT_DIR/lib_notify.sh\"
+            source \"$SCRIPT_DIR/utils/watcher_status.sh\"
 
+            watcher_status_init \"$watcher_type\" || WATCHER_STATUS_ID=''
             write_pid_file \"$pid_file\" \"\$\$\"
             append_log \"$RUNTIME_LOG\" \"${watcher_type}_watcher started pid=\$\$\"
-            trap 'remove_pid_file_for_pid \"$pid_file\" \"\$\$\"' EXIT
+            notification_queue_start \"$watcher_type\" \"$RUNTIME_LOG\" \"$ERROR_LOG_FILE\"
+            trap '
+                exit_status=\$?
+                if [ \"\$exit_status\" -ne 0 ]; then
+                    append_log \"$RUNTIME_LOG\" \"${watcher_type}_watcher exited pid=\$\$ status=\$exit_status\"
+                fi
+                notification_queue_stop \"$watcher_type\"
+                remove_pid_file_for_pid \"$pid_file\" \"\$\$\"
+            ' EXIT
 
             source \"$watcher_script\"
             ${watcher_type}_watcher_run notify_callback \"$RUNTIME_LOG\"
@@ -246,17 +319,34 @@ start_watcher_process() {
         nohup bash -c "$child_command" "$marker" </dev/null >>"$RUNTIME_LOG" 2>&1 &
     fi
 
-    sleep 1
-
-    if is_watcher_running "$pid_file" "$marker" "$legacy_command"; then
+    local attempts=60
+    while [ "$attempts" -gt 0 ]; do
         local pid
         pid=$(read_pid_file "$pid_file")
-        echo "${watcher_type} watcher started (pid ${pid:-unknown})."
+        if [ -n "$pid" ] && pid_is_alive "$pid"; then
+            if grep -Fq "${watcher_type}_watcher ready pid=$pid " "$RUNTIME_LOG"; then
+                echo "${watcher_type} watcher started (pid ${pid:-unknown})."
+                return 0
+            elif grep -Fq "${watcher_type}_watcher snapshot captured pid=$pid " "$RUNTIME_LOG"; then
+                echo "${watcher_type} watcher started and is initializing (pid ${pid})."
+                return 0
+            fi
+        fi
+        if [ -n "$pid" ] && ! pid_is_alive "$pid"; then
+            break
+        fi
+        sleep 0.1
+        attempts=$((attempts - 1))
+    done
+
+    pid=$(read_pid_file "$pid_file")
+    if [ -n "$pid" ] && watcher_process_matches "$pid" "$marker" "$legacy_command"; then
+        echo "${watcher_type} watcher process launched (pid $pid). Startup snapshot pending. Check $RUNTIME_LOG."
         return 0
-    else
-        echo "${watcher_type} watcher failed to start. Check $RUNTIME_LOG." >&2
-        return 1
     fi
+
+    echo "${watcher_type} watcher failed to start. Check $RUNTIME_LOG." >&2
+    return 1
 }
 
 stop_watcher_process() {
@@ -288,6 +378,15 @@ stop_watcher_process() {
     if ! watcher_process_matches "$pid" "$marker" "$legacy_command"; then
         rm -f -- "$pid_file"
     fi
+
+    local lock_attempts=40
+    while [ "$lock_attempts" -gt 0 ]; do
+        if (exec 8>"$STATE_DIR/${watcher_type}_watcher.lock"; flock -n 8); then
+            break
+        fi
+        sleep 0.05
+        lock_attempts=$((lock_attempts - 1))
+    done
 
     if [ "$stopped" -eq 1 ]; then
         echo "${watcher_type} watcher stopped."
@@ -322,17 +421,21 @@ status_watcher_process() {
     local display_name
     local marker
     local legacy_command
+    local pid=""
+    local details="${AI_ASSISTANT_NOTIFY_STATUS_DETAILS:-false}"
 
     marker=$(watcher_process_marker "$watcher_type")
     legacy_command=$(legacy_watcher_command "$watcher_type")
 
     if is_watcher_running "$pid_file" "$marker" "$legacy_command"; then
-        local pid
         pid=$(read_pid_file "$pid_file")
         if grep -Fq "${watcher_type}_watcher ready pid=$pid " "$RUNTIME_LOG"; then
             echo "${watcher_type} watcher is running (pid ${pid:-unknown})."
         else
             echo "${watcher_type} watcher is initializing (pid ${pid:-unknown})."
+        fi
+        if [ -n "$pid" ] && [ -r "/proc/$pid/stat" ]; then
+            echo "Uptime: $(ps -o etime= -p "$pid" 2>/dev/null | sed 's/^ *//' || printf 'unknown')"
         fi
     else
         echo "${watcher_type} watcher is not running."
@@ -357,23 +460,61 @@ status_watcher_process() {
         echo "${display_name}: ${installed_version:-unknown} ($source_name)"
         echo "Core events: $event_status"
     fi
+
+    case "${details,,}" in
+        true|yes|on|1) watcher_status_show_details "$watcher_type" "$pid" ;;
+    esac
 }
 
 normalize_watcher_type() {
     local watcher_type="${1:-all}"
+    local value_source="${2:-watcher type}"
+    local remaining item supported found
+    local -a watchers=()
 
-    case "$watcher_type" in
-        ""|all)
-            printf 'all\n'
-            ;;
-        codex|claude)
-            printf '%s\n' "$watcher_type"
-            ;;
-        *)
-            echo "Error: unsupported watcher type: $watcher_type" >&2
+    # Trim around the whole value and each comma-delimited name. Splitting by
+    # hand preserves empty trailing entries so typos cannot select extra tools.
+    remaining="${watcher_type#"${watcher_type%%[![:space:]]*}"}"
+    remaining="${remaining%"${remaining##*[![:space:]]}"}"
+    if [ -z "$remaining" ] || [ "$remaining" = all ]; then
+        printf 'all\n'
+        return 0
+    fi
+
+    while :; do
+        item="${remaining%%,*}"
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        found=0
+        for supported in "${SUPPORTED_WATCHERS[@]}"; do
+            if [ "$item" = "$supported" ]; then
+                found=1
+                break
+            fi
+        done
+        if [ "$found" -eq 0 ]; then
+            echo "Error: unsupported $value_source entry '${item:-<empty>}' (expected a comma-separated list of ${SUPPORTED_WATCHERS[*]}, or all alone)." >&2
             return 1
-            ;;
-    esac
+        fi
+        # Deduplicate without changing the requested startup order.
+        found=0
+        for supported in "${watchers[@]}"; do
+            if [ "$item" = "$supported" ]; then found=1; break; fi
+        done
+        if [ "$found" -eq 0 ]; then watchers+=("$item"); fi
+        [[ "$remaining" == *,* ]] || break
+        remaining="${remaining#*,}"
+    done
+    local IFS=,
+    printf '%s\n' "${watchers[*]}"
+}
+
+resolve_watcher_type() {
+    if [ -n "${1:-}" ]; then
+        normalize_watcher_type "$1"
+    else
+        normalize_watcher_type "${AI_ASSISTANT_NOTIFY_WATCHER_TYPE:-all}" AI_ASSISTANT_NOTIFY_WATCHER_TYPE
+    fi
 }
 
 run_command() {
@@ -385,7 +526,7 @@ run_command() {
     local legacy_command
     local pid
 
-    watcher_type=$(normalize_watcher_type "${1:-all}")
+    watcher_type=$(resolve_watcher_type "${1:-}") || return 1
 
     collect_watcher_targets "$watcher_type" || return 1
 
@@ -422,7 +563,24 @@ run_command() {
         return 1
     fi
 
-    wait
+    local running
+    while :; do
+        running=0
+        for entry in "${RUN_STARTED_WATCHERS[@]:-}"; do
+            [ -n "$entry" ] || continue
+            pid=${entry#*:}
+            if [ -z "$pid" ]; then
+                watcher=${entry%%:*}
+                pid=$(read_pid_file "$STATE_DIR/${watcher}_watcher.pid")
+            fi
+            if pid_is_alive "$pid"; then
+                running=1
+                break
+            fi
+        done
+        [ "$running" -eq 1 ] || break
+        sleep 0.2
+    done
 }
 
 run_cleanup_started_watchers() {
@@ -446,6 +604,14 @@ run_cleanup_started_watchers() {
         legacy_command=$(legacy_watcher_command "$watcher")
         terminate_pid "$pid" "$marker" "$legacy_command" || true
         remove_pid_file_for_pid "$STATE_DIR/${watcher}_watcher.pid" "$pid"
+        local lock_attempts=40
+        while [ "$lock_attempts" -gt 0 ]; do
+            if (exec 8>"$STATE_DIR/${watcher}_watcher.lock"; flock -n 8); then
+                break
+            fi
+            sleep 0.05
+            lock_attempts=$((lock_attempts - 1))
+        done
     done
 }
 
@@ -461,12 +627,15 @@ run_signal_handler() {
 
 start_command() {
     local watcher_type
+
+    watcher_type=$(resolve_watcher_type "${1:-}") || return 1
+    collect_watcher_targets "$watcher_type" || return 1
+    start_selected_watchers
+}
+
+start_selected_watchers() {
     local watcher
     local start_failed=0
-
-    watcher_type=$(normalize_watcher_type "${1:-all}")
-
-    collect_watcher_targets "$watcher_type" || exit 1
 
     for watcher in "${SELECTED_WATCHERS[@]}"; do
         if ! start_watcher_process "$watcher"; then
@@ -474,30 +643,33 @@ start_command() {
         fi
     done
 
-    if [ "$start_failed" -ne 0 ]; then
-        exit 1
-    fi
+    return "$start_failed"
 }
 
 stop_command() {
     local watcher_type
+    local watcher
+    local -a targets=()
 
-    watcher_type=$(normalize_watcher_type "${1:-all}")
+    watcher_type=$(resolve_watcher_type "${1:-}") || return 1
 
     if [ "$watcher_type" = "all" ]; then
-        stop_watcher_process "codex"
-        stop_watcher_process "claude"
+        targets=("${SUPPORTED_WATCHERS[@]}")
     else
-        stop_watcher_process "$watcher_type"
+        IFS=, read -r -a targets <<< "$watcher_type"
     fi
+    for watcher in "${targets[@]}"; do
+        stop_watcher_process "$watcher"
+    done
 }
 
 status_command() {
     local watcher_type
     local watcher
     local first=1
+    local -a targets=()
 
-    watcher_type=$(normalize_watcher_type "${1:-all}")
+    watcher_type=$(resolve_watcher_type "${1:-}") || return 1
 
     echo "Runtime log: $RUNTIME_LOG"
     echo "Error log: $ERROR_LOG_FILE"
@@ -509,23 +681,70 @@ status_command() {
     echo ""
 
     if [ "$watcher_type" = "all" ]; then
-        for watcher in codex claude; do
-            if [ "$first" -eq 0 ]; then
-                echo ""
-            fi
-            first=0
-
-            if is_watcher_configured "$watcher"; then
-                status_watcher_process "$watcher"
-            else
-                echo "${watcher} watcher: not configured"
-            fi
-        done
-    elif is_watcher_configured "$watcher_type"; then
-        status_watcher_process "$watcher_type"
+        targets=("${SUPPORTED_WATCHERS[@]}")
     else
-        echo "${watcher_type} watcher: not configured"
+        IFS=, read -r -a targets <<< "$watcher_type"
     fi
+    for watcher in "${targets[@]}"; do
+        if [ "$first" -eq 0 ]; then echo ""; fi
+        first=0
+        if is_watcher_configured "$watcher"; then
+            status_watcher_process "$watcher"
+        else
+            echo "${watcher} watcher: not configured"
+        fi
+    done
+}
+
+restart_command() {
+    local watcher_type
+
+    watcher_type=$(resolve_watcher_type "${1:-}") || return 1
+    collect_watcher_targets "$watcher_type" || return 1
+    stop_command "$watcher_type" || return 1
+    start_selected_watchers
+}
+
+doctor_command() {
+    local failed=0
+    local dependency
+    local watcher
+    local watcher_script
+
+    for dependency in bash curl flock jq; do
+        if command -v "$dependency" >/dev/null 2>&1; then
+            printf 'dependency %s: ok\n' "$dependency"
+        else
+            printf 'dependency %s: missing\n' "$dependency"
+            failed=1
+        fi
+    done
+    if [ -f "$ENV_FILE" ]; then
+        printf 'config: %s\n' "$ENV_FILE"
+    else
+        printf 'config: missing (%s)\n' "$ENV_FILE"
+        failed=1
+    fi
+    for watcher in "${SUPPORTED_WATCHERS[@]}"; do
+        watcher_script="$SCRIPT_DIR/watchers/${watcher}_watcher.sh"
+        if [ -f "$watcher_script" ]; then
+            printf '%s watcher script: ok\n' "$watcher"
+        else
+            printf '%s watcher script: missing\n' "$watcher"
+            failed=1
+        fi
+        if is_watcher_configured "$watcher" && [ -f "$watcher_script" ]; then
+            if (source "$watcher_script"; "${watcher}_watcher_init" >/dev/null 2>&1); then
+                printf '%s data source: ok\n' "$watcher"
+            else
+                printf '%s data source: unavailable\n' "$watcher"
+                failed=1
+            fi
+        else
+            printf '%s webhook: not configured\n' "$watcher"
+        fi
+    done
+    return "$failed"
 }
 
 test_notify() {
@@ -572,7 +791,7 @@ test_notify() {
 }
 
 COMMAND="${1:-}"
-WATCHER_TYPE="${2:-all}"
+WATCHER_TYPE="${2:-}"
 
 case "$COMMAND" in
     run)
@@ -584,11 +803,22 @@ case "$COMMAND" in
         start_command "$WATCHER_TYPE"
         ;;
     stop)
+        if [ -z "$WATCHER_TYPE" ] && [ -f "$ENV_FILE" ]; then
+            load_config
+        fi
         stop_command "$WATCHER_TYPE"
         ;;
     status)
         load_config
         status_command "$WATCHER_TYPE"
+        ;;
+    restart)
+        load_config
+        restart_command "$WATCHER_TYPE"
+        ;;
+    doctor)
+        load_config || true
+        doctor_command
         ;;
     test-notify)
         load_config

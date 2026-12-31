@@ -25,10 +25,18 @@ feishu_is_non_negative_integer() {
 }
 
 feishu_response_code() {
-    sed -nE '/"(code|StatusCode)"[[:space:]]*:[[:space:]]*-?[0-9]+/ {
-        s/.*"(code|StatusCode)"[[:space:]]*:[[:space:]]*(-?[0-9]+).*/\2/p
-        q
-    }' <<< "$1"
+    local response="$1"
+
+    if ! command -v jq >/dev/null 2>&1; then
+        return 1
+    fi
+
+    jq -er '
+        select(type == "object")
+        | (.code // .StatusCode)
+        | select(type == "number" or type == "string")
+        | tostring
+    ' <<< "$response" 2>/dev/null || true
 }
 
 feishu_is_retryable_curl_exit() {

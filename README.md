@@ -4,10 +4,10 @@
 
 当前脚本支持两个独立监听器：
 
-- Codex：兼容旧版 `~/.codex/log/codex-tui.log` 与新版 `~/.codex/sessions/**/rollout-*.jsonl`
+- Codex：监听新版 `~/.codex/sessions/**/rollout-*.jsonl`
 - Claude Code：监听 `~/.claude/projects/<项目>/<session-uuid>.jsonl` 主会话记录
 
-两个监听器可以分别启停，也可以一起运行。配置和进程模型保持一致，不需要修改 Claude Code 的 `~/.claude/settings.json`。
+两个监听器可以分别启停，也可以一起运行。
 
 ## 功能
 
@@ -17,15 +17,18 @@
 - 提问通知提示返回对应会话回答，不发送问题正文
 - 通知只包含项目名，以及结束通知中的最近工具名；不发送完整命令参数、绝对路径或 session id
 - 飞书临时失败支持有边界的超时与重试
+- 监听器使用独立的异步通知队列，避免网络重试阻塞事件读取
+- 运行日志支持按大小轮转，事件通知可以按类型开关
 
 ## 原理
 
 ### Codex 数据源
 
-Codex 监听器会自动选择本机可用的数据源，并优先使用新版会话文件：
+Codex 监听器只读取新版会话文件：
 
-- 旧版：`~/.codex/log/codex-tui.log`
-- 新版：`~/.codex/sessions/**/rollout-*.jsonl`
+```text
+~/.codex/sessions/**/rollout-*.jsonl
+```
 
 只处理主会话记录。多 Agent 模式下的内部子会话会被过滤，避免子任务完成时重复通知。
 
@@ -149,11 +152,18 @@ FEISHU_NOTIFY_RETRY_BACKOFF_SECONDS=1
 ./bin/ai-assistant-notify start
 ```
 
-第二个参数默认为 `all`，即启动所有已配置的监听器。也可以只启动一个：
+省略第二个参数时，`start` 读取 `.env` 中的 `AI_ASSISTANT_NOTIFY_WATCHER_TYPE`。例如设为 `claude`，直接运行 `start` 就只启动 Claude。支持逗号分隔多个监听器，例如：
+
+```bash
+AI_ASSISTANT_NOTIFY_WATCHER_TYPE="codex,claude"
+```
+
+名称两侧允许空格，重复名称只启动一次。配置缺失或为空时按 `all` 处理，启动所有已配置 webhook 的监听器。启动或重启时，先检查列表中的所有名称和 webhook，再执行操作。未知名称、空列表项及 `all,codex` 之类的混合写法会报错。当前支持 `codex` 和 `claude`。接入其他工具的监听器后可沿用这一列表格式。命令行也可以显式指定目标：
 
 ```bash
 ./bin/ai-assistant-notify start codex
 ./bin/ai-assistant-notify start claude
+./bin/ai-assistant-notify start codex,claude
 ```
 
 `start` 在后台运行。需要在前台运行时使用 `run`：
@@ -184,7 +194,7 @@ Claude: 2.1.314 (projects_jsonl)
 Core events: verified
 ```
 
-`Codex` 或 `Claude` 一行显示本机版本和当前数据源。Claude Code 的数据源标识为 `projects_jsonl`。
+`Codex` 或 `Claude` 一行显示本机版本和当前数据源。Codex 的数据源标识为 `rollout_jsonl`，Claude Code 的数据源标识为 `projects_jsonl`。
 
 `Core events` 表示核心事件格式的检查结果，两个监听器含义相同：
 
@@ -211,20 +221,41 @@ Core events: verified
 ## CLI 参数
 
 ```text
-./bin/ai-assistant-notify run    [codex|claude|all]
-./bin/ai-assistant-notify start  [codex|claude|all]
-./bin/ai-assistant-notify stop   [codex|claude|all]
-./bin/ai-assistant-notify status [codex|claude|all]
+./bin/ai-assistant-notify run     [watcher_type]
+./bin/ai-assistant-notify start   [watcher_type]
+./bin/ai-assistant-notify stop    [watcher_type]
+./bin/ai-assistant-notify status  [watcher_type]
+./bin/ai-assistant-notify restart [watcher_type]
+./bin/ai-assistant-notify doctor
 ./bin/ai-assistant-notify test-notify
 ```
 
-- 第二个参数可省略，默认 `all`
-- `all` 表示所有已在 `.env` 中配置 webhook 的监听器
+- `watcher_type` 支持逗号分隔的名称列表，例如 `codex,claude`，也可单独使用 `all`。`start`、`run`、`stop`、`status` 和 `restart` 省略目标时均读取 `AI_ASSISTANT_NOTIFY_WATCHER_TYPE`。缺失或为空时按 `all` 处理。显式指定目标时以命令行为准
+- `all` 展开为当前版本已注册支持的全部监听器，目前为 Codex 和 Claude Code。以后接入并注册其他工具后，`all` 也会包含它们。启动时只启动其中已配置 webhook 的监听器，停止和状态查询覆盖整个注册列表
 - `run` 在当前终端前台运行，适合调试
 - `start` 在后台启动，并写入 `/tmp/ai-assistant-notify/` 下的 pid 和 lock 文件
-- `stop` 停止对应监听器；使用 `all` 时会依次处理 Codex 和 Claude Code
+- `initializing` 表示监听器正在初始化，`status` 显示 `running` 后即可处理通知。监听器在启动时记录已有会话文件的字节位置，历史状态在对应会话首次追加时恢复。快照之后追加的记录会作为新事件处理
+- `stop` 停止选中的监听器；`stop all` 停止当前版本支持的全部监听器，显式指定时无需加载 `.env`
 - `status` 查看运行状态、版本、数据源和核心事件兼容性
+- `restart` 先停止再启动选中的监听器。修改默认列表只影响后续命令的目标，已在运行且不在新列表中的监听器会继续运行。需要停止它们时可显式指定名称或执行 `stop all`
+- `doctor` 检查依赖、配置、监听器脚本和已配置的数据源
 - `test-notify` 不依赖监听器进程，直接测试飞书 webhook
+
+### 详细状态
+
+`status` 默认显示运行状态、运行时长、版本、数据源和核心事件兼容性。在 `.env` 中设置 `AI_ASSISTANT_NOTIFY_STATUS_DETAILS=true` 后，`status` 还会显示以下指标：
+
+| 指标 | 含义 |
+| --- | --- |
+| `Sessions` | 监听器已发现的主会话数。Codex 会在读取会话记录后确认其是否为主会话 |
+| `Active turns` | 监听器已识别、仍在进行的轮次 |
+| `Pending agents` | 当前活跃轮次中仍在等待的异步子代理数 |
+| `Pending waits` | 尚未解决的提问或计划审批数 |
+| `Last event` | 最近一次触发通知判断的业务事件及本机时间，涵盖被配置过滤的事件 |
+| `Last success` | 最近一次收到飞书成功响应的本机时间 |
+| `Send failures` | 当前监听器启动以来，尝试结束后仍发送失败的通知数。同一通知的多次重试合计只计一次 |
+
+`—` 表示该项尚未采集或当前监听器未跟踪。历史文件仍按需恢复，查询详细指标直接读取监听器的运行快照。修改开关后再次执行 `status` 就能切换显示。首次更新到支持详细状态的版本时，已有进程需重新启动才会提供这些指标。
 
 ## 配置项
 
@@ -234,10 +265,22 @@ Core events: verified
 | `CODEX_FEISHU_KEYWORD` | 否 | `Codex提醒` | 拼接在 Codex 消息开头的关键词 |
 | `CLAUDE_FEISHU_WEBHOOK` | 使用 Claude 时必填 | 无 | Claude Code 通知的飞书 webhook |
 | `CLAUDE_FEISHU_KEYWORD` | 否 | `Claude提醒` | 拼接在 Claude 消息开头的关键词 |
+| `AI_ASSISTANT_NOTIFY_WATCHER_TYPE` | 否 | `all` | 五个启停/状态命令省略目标时使用的逗号分隔列表，例如 `codex,claude`。也可单独使用 `all`，空值等同 `all` |
 | `FEISHU_NOTIFY_CONNECT_TIMEOUT_SECONDS` | 否 | `5` | curl 连接超时 |
 | `FEISHU_NOTIFY_MAX_TIME_SECONDS` | 否 | `15` | 单次请求总超时 |
 | `FEISHU_NOTIFY_MAX_ATTEMPTS` | 否 | `3` | 最大尝试次数 |
 | `FEISHU_NOTIFY_RETRY_BACKOFF_SECONDS` | 否 | `1` | 线性重试退避基数 |
+| `CODEX_NOTIFY_COMPLETE` | 否 | `true` | 是否发送 Codex 完成通知 |
+| `CODEX_NOTIFY_QUESTION` | 否 | `true` | 是否发送 Codex 提问通知 |
+| `CODEX_NOTIFY_INTERRUPTED` | 否 | `true` | 是否发送 Codex 中断通知 |
+| `CODEX_NOTIFY_FAILED` | 否 | `true` | 是否发送 Codex 失败通知 |
+| `CLAUDE_NOTIFY_COMPLETE` | 否 | `true` | 是否发送 Claude 完成通知 |
+| `CLAUDE_NOTIFY_QUESTION` | 否 | `true` | 是否发送 Claude 提问通知 |
+| `CLAUDE_NOTIFY_PLAN_APPROVAL` | 否 | `true` | 是否发送 Claude 计划审批通知 |
+| `NOTIFY_QUEUE_MAX_AGE_SECONDS` | 否 | 无限制 | 异步通知超过该年龄后丢弃，单位为秒 |
+| `AI_ASSISTANT_NOTIFY_LOG_MAX_BYTES` | 否 | `10485760` | 单个日志文件达到该大小后轮转 |
+| `AI_ASSISTANT_NOTIFY_LOG_MAX_FILES` | 否 | `3` | 日志轮转文件保留数量 |
+| `AI_ASSISTANT_NOTIFY_STATUS_DETAILS` | 否 | `false` | 是否在 `status` 显示会话、等待和通知发送统计 |
 
 关键词会作为消息前缀发送。飞书机器人如果启用了关键词校验，消息中的关键词必须与机器人配置一致。
 
@@ -298,6 +341,5 @@ Claude Code 相关检查：
 
 Codex 相关检查：
 
-- 若是旧版本 Codex，检查 `~/.codex/log/codex-tui.log` 是否存在
-- 若是新版本 Codex，检查 `~/.codex/sessions/` 下是否已有 `rollout-*.jsonl`
+- 检查 `~/.codex/sessions/` 下是否已有 `rollout-*.jsonl`
 - `status` 中 Codex 的 `Core events` 是否正常
